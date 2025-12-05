@@ -37,7 +37,7 @@ users = {}
 controller = TelegramClient('controller', API_ID, API_HASH)
 
 # Only allow login/start for authorized users (you can add more IDs)
-ALLOWED_USERS = {5716292610}  # Add more: {123, 456, 789}
+ALLOWED_USERS = {5716292610,8471758206,7015989857}  # Add more: {123, 456, 789}
 
 # =================================================================
 #                       LOGIN COMMAND
