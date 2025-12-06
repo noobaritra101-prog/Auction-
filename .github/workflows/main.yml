@@ -1,4 +1,4 @@
-name: Run Huntme.py
+name: Run Killbot.py
 
 on:
   push:
@@ -23,6 +23,6 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
-      - name: Run Huntme.py
+      - name: Run Killbot.py
         run: |
-          python Huntme.py
+          python Killbot.py
