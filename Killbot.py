@@ -8,7 +8,7 @@ import os
 # ================== CONFIG ==================
 API_ID = 8447214
 API_HASH = '9ec5782ddd935f7e2763e5e49a590c0d'
-BOT_TOKEN = '789456123:AAFxxxxxxxxxxxxxxxxxxxxxxxxxxx'  # ← Your bot token
+BOT_TOKEN = '8203274887:AAH3lKGktPSPiEyvzhsvJ0w-3eB_r0Rv_3k'  # ← Your bot token
 
 POKEMON_BOT_ID = 572621020
 DATA_FILE = "users_data.json"
