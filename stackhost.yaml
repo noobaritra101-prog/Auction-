@@ -1,17 +1,16 @@
 user:
-  name: aritraghosh
-  github: aritraghosh-py
+  name: "aritraghosh"
+  github: "aritraghosh-py"
 
-language: "python"
-python_version: "3.10"
+runtime:
+  image: "python:3.11-slim"
 
 commands:
+  package: ""
   build:
     - "pip install -r requirements.txt"
-  package:
-    - "nano inxi"
-  start:
-    - "python3 agus.py"
+  start: "python3 agus.py"
 
-env:
-  - "ENVIRONMENT=production"
+repository:
+  branch: "main"
+  auto_deploy: true
