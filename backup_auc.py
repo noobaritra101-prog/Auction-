@@ -1,511 +1,296 @@
-# Ben 10 Telegram Bot - Full Version (as of December 2025)
-# Features:
-# - Inline buttons for spin, PvE difficulty
-# - Turn-based battle system with inline move selection
-# - Alien switching (basic)
-# - Simple status conditions (burn, stun, etc.)
-# - Lab system (build + speedup)
-# - Team management (basic)
-# - Owner admin commands (.add)
-# - PvP basic support (same chat)
-
 import telebot
-from telebot import types
 import random
 import sqlite3
-import json
-from datetime import datetime, timedelta
+import os
+import sys
+import requests
+from telebot import types
+from datetime import datetime
 
-# ================================================
-# CONFIGURATION - CHANGE THESE VALUES
-# ================================================
+# --- CONFIGURATION ---
+BOT_TOKEN = '8203274887:AAH3lKGktPSPiEyvzhsvJ0w-3eB_r0Rv_3k'
+OWNER_ID =  5716292610 # Your Telegram ID
+GITHUB_URL = "https://raw.githubusercontent.com/USER/REPO/main/bot.py"
 
-BOT_TOKEN = '8203274887:AAH3lKGktPSPiEyvzhsvJ0w-3eB_r0Rv_3k'          # ← Replace with your bot token
-OWNER_ID = 5716292610                      # ← Replace with your Telegram user ID
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode='HTML')
+alien_registry = {}
+active_battles = {}
 
-bot = telebot.TeleBot(BOT_TOKEN)
-
-# Database connection
-conn = sqlite3.connect('ben10_bot.db', check_same_thread=False)
+# --- DATABASE SETUP ---
+conn = sqlite3.connect('ben10bot.db', check_same_thread=False)
 c = conn.cursor()
 
-# Create all necessary tables
-c.executescript('''
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    coins INTEGER DEFAULT 100,
-    smoothies INTEGER DEFAULT 10
-);
+def init_db():
+    c.execute('''CREATE TABLE IF NOT EXISTS users 
+                 (user_id INTEGER PRIMARY KEY, coins INTEGER DEFAULT 100, smoothies INTEGER DEFAULT 10)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS user_dna 
+                 (user_id INTEGER, alien TEXT, dna INTEGER DEFAULT 0, PRIMARY KEY(user_id, alien))''')
+    c.execute('''CREATE TABLE IF NOT EXISTS user_aliens 
+                 (user_id INTEGER, alien TEXT, level INTEGER DEFAULT 1, PRIMARY KEY(user_id, alien))''')
+    c.execute('''CREATE TABLE IF NOT EXISTS user_alien_images 
+                 (user_id INTEGER, alien TEXT, file_id TEXT, PRIMARY KEY(user_id, alien))''')
+    c.execute('''CREATE TABLE IF NOT EXISTS user_team 
+                 (user_id INTEGER PRIMARY KEY, s1 TEXT, s2 TEXT, s3 TEXT)''')
+    conn.commit()
 
-CREATE TABLE IF NOT EXISTS user_dna (
-    user_id INTEGER,
-    alien TEXT,
-    dna INTEGER DEFAULT 0,
-    PRIMARY KEY (user_id, alien)
-);
+init_db()
 
-CREATE TABLE IF NOT EXISTS user_aliens (
-    user_id INTEGER,
-    alien TEXT,
-    level INTEGER DEFAULT 1,
-    PRIMARY KEY (user_id, alien)
-);
-
-CREATE TABLE IF NOT EXISTS user_alien_images (
-    user_id INTEGER,
-    alien TEXT,
-    file_id TEXT,
-    PRIMARY KEY (user_id, alien)
-);
-
-CREATE TABLE IF NOT EXISTS user_team (
-    user_id INTEGER PRIMARY KEY,
-    slot1 TEXT DEFAULT '',
-    slot2 TEXT DEFAULT '',
-    slot3 TEXT DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS user_lab (
-    user_id INTEGER PRIMARY KEY,
-    alien TEXT,
-    start_time TEXT,
-    eta_time TEXT
-);
-
-CREATE TABLE IF NOT EXISTS battles (
-    battle_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    player1_id INTEGER,
-    player2_id INTEGER DEFAULT 0,
-    p1_team TEXT,
-    p1_levels TEXT,
-    p1_hp TEXT,
-    p1_status TEXT DEFAULT '{}',
-    p2_team TEXT,
-    p2_levels TEXT,
-    p2_hp TEXT,
-    p2_status TEXT DEFAULT '{}',
-    current_turn TEXT,           -- 'p1' or 'p2'
-    active_p1_idx INTEGER DEFAULT 0,
-    active_p2_idx INTEGER DEFAULT 0
-);
-''')
-conn.commit()
-
-# ================================================
-# ALIEN DATA
-# ================================================
-
-ALIENS = {
-    "heatblast": {
-        "hp": 90, "atk": 100, "def": 60, "spd": 70,
-        "moves": [
-            {"name": "Fire Punch", "power": 80, "type": "physical", "effect": {"burn": 0.3}},
-            {"name": "Flame Thrower", "power": 95, "type": "special", "effect": {"burn": 0.1}},
-            {"name": "Defend", "power": 0, "type": "defend"},
-            {"name": "Switch", "power": 0, "type": "switch"}
-        ]
-    },
-    "fourarms": {
-        "hp": 160, "atk": 130, "def": 95, "spd": 35,
-        "moves": [
-            {"name": "Quad Smack", "power": 90, "type": "physical"},
-            {"name": "Seismic Fist", "power": 110, "type": "physical", "effect": {"stun": 0.2}},
-            {"name": "Defend", "power": 0, "type": "defend"},
-            {"name": "Switch", "power": 0, "type": "switch"}
-        ]
-    },
-    "xlr8": {
-        "hp": 70, "atk": 75, "def": 45, "spd": 140,
-        "moves": [
-            {"name": "Speed Strike", "power": 70, "type": "physical"},
-            {"name": "Sonic Rush", "power": 85, "type": "special"},
-            {"name": "Defend", "power": 0, "type": "defend"},
-            {"name": "Switch", "power": 0, "type": "switch"}
-        ]
-    },
-    "diamondhead": {
-        "hp": 110, "atk": 85, "def": 90, "spd": 50,
-        "moves": [
-            {"name": "Crystal Shard", "power": 90, "type": "special"},
-            {"name": "Diamond Blade", "power": 85, "type": "physical"},
-            {"name": "Defend", "power": 0, "type": "defend"},
-            {"name": "Switch", "power": 0, "type": "switch"}
-        ]
-    },
-    # Add more aliens here...
-}
-
-ALL_ALIENS = list(ALIENS.keys())
-
-SPIN_COSTS = {1: 10, 5: 45, 10: 90}
-
-# Simple status effects
-STATUS = {
-    "burn": {"damage": 0.1, "turns": 3},
-    "stun": {"skip": True, "turns": 1}
-}
-
-# ================================================
-# HELPER FUNCTIONS
-# ================================================
-
-def get_user(user_id):
-    c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    row = c.fetchone()
-    if not row:
-        username = ""
-        c.execute("INSERT INTO users (user_id, username) VALUES (?, ?)", (user_id, username))
+# --- HELPER FUNCTIONS ---
+def get_user_data(user_id):
+    c.execute("SELECT coins, smoothies FROM users WHERE user_id = ?", (user_id,))
+    res = c.fetchone()
+    if not res:
+        c.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
         conn.commit()
-        return {"id": user_id, "username": username, "coins": 100, "smoothies": 10}
-    return {"id": row[0], "username": row[1], "coins": row[2], "smoothies": row[3]}
+        return 100, 10
+    return res
 
-def update_user(user_id, **kwargs):
-    for k, v in kwargs.items():
-        c.execute(f"UPDATE users SET {k} = ? WHERE user_id = ?", (v, user_id))
-    conn.commit()
+def scale_stat(base, level):
+    # Stats increase by 10% per level up to level 15
+    return int(base * (1 + (min(level, 15) - 1) * 0.1))
 
-def has_alien(user_id, alien):
-    c.execute("SELECT 1 FROM user_aliens WHERE user_id = ? AND alien = ?", (user_id, alien))
-    return c.fetchone() is not None
+# --- DATA LOADER ---
+@bot.message_handler(commands=['dataload'])
+def load_data(message):
+    global alien_registry
+    try:
+        with open('aliens.txt', 'r') as f:
+            for line in f:
+                name, moves_raw, stats_raw = line.strip().split('|')
+                moves = []
+                for m in moves_raw.split(','):
+                    m_parts = m.split(':')
+                    moves.append({'name': m_parts[0], 'pwr': int(m_parts[1]), 'lvl': int(m_parts[2])})
+                stats = [int(s) for s in stats_raw.split(',')]
+                alien_registry[name.lower()] = {
+                    'moves': moves, 'hp': stats[0], 'atk': stats[1], 'def': stats[2], 'spd': stats[3]
+                }
+        bot.reply_to(message, f"🧬 <b>Database Loaded!</b> {len(alien_registry)} aliens found.")
+    except Exception as e:
+        bot.reply_to(message, f"❌ Error loading aliens.txt: {e}")
 
-def get_alien_level(user_id, alien):
-    c.execute("SELECT level FROM user_aliens WHERE user_id = ? AND alien = ?", (user_id, alien))
-    row = c.fetchone()
-    return row[0] if row else 0
-
-def unlock_or_level_alien(user_id, alien):
-    if has_alien(user_id, alien):
-        c.execute("UPDATE user_aliens SET level = level + 1 WHERE user_id = ? AND alien = ?", (user_id, alien))
-    else:
-        c.execute("INSERT INTO user_aliens (user_id, alien, level) VALUES (?, ?, 1)", (user_id, alien))
-    conn.commit()
-
-def get_team(user_id):
-    c.execute("SELECT slot1, slot2, slot3 FROM user_team WHERE user_id = ?", (user_id,))
-    row = c.fetchone()
-    return [x for x in row if x] if row else []
-
-def set_team_slot(user_id, slot, alien):
-    field = f"slot{slot}"
-    c.execute(f"INSERT OR REPLACE INTO user_team (user_id, {field}) VALUES (?, ?)", (user_id, alien))
-    conn.commit()
-
-def get_valid_team(user_id):
-    team = get_team(user_id)
-    valid = [a for a in team if has_alien(user_id, a)]
-    levels = [get_alien_level(user_id, a) for a in valid]
-    return valid, levels
-
-def get_stat(alien, level, stat):
-    base = ALIENS.get(alien, {}).get(stat, 50)
-    return int(base * (1 + 0.1 * (level - 1)))
-
-def roll_spin(user_id):
-    r = random.random()
-    if r < 0.001:
-        alien = random.choice(ALL_ALIENS)
-        unlock_or_level_alien(user_id, alien)
-        return f"🎉 JACKPOT! {alien} unlocked!"
-    elif r < 0.15:
-        sm = random.randint(1, 5)
-        user = get_user(user_id)
-        update_user(user_id, smoothies=user["smoothies"] + sm)
-        return f"+{sm} 🥤"
-    elif r < 0.35:
-        coins = random.randint(100, 500)
-        user = get_user(user_id)
-        update_user(user_id, coins=user["coins"] + coins)
-        return f"+{coins} 🪙"
-    else:
-        alien = random.choice(ALL_ALIENS)
-        dna = random.randint(1, 5)
-        c.execute("""
-            INSERT OR REPLACE INTO user_dna (user_id, alien, dna)
-            VALUES (?, ?, COALESCE((SELECT dna FROM user_dna WHERE user_id=? AND alien=?) + ?, ?))
-        """, (user_id, alien, user_id, alien, dna, dna))
+# --- OWNER COMMANDS ---
+@bot.message_handler(regexp=r"^\.add (\w+) (\d+)")
+def owner_add(message):
+    if message.from_user.id != OWNER_ID: return
+    try:
+        resource = message.text.split()[1].lower()
+        amount = int(message.text.split()[2])
+        if resource == "coins":
+            c.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (amount, message.from_user.id))
+        elif resource == "smoothies":
+            c.execute("UPDATE users SET smoothies = smoothies + ? WHERE user_id = ?", (amount, message.from_user.id))
         conn.commit()
-        return f"+{dna} DNA {alien}"
+        bot.reply_to(message, f"✅ Added {amount} {resource}!")
+    except: pass
 
-# ================================================
-# INLINE KEYBOARDS
-# ================================================
-
-def main_menu():
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.add("Spin 🎰", "Battle ⚔️")
-    markup.add("Profile 👤", "Team 🛠")
-    markup.add("Lab 🧪")
-    return markup
-
-def spin_keyboard():
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    markup.add(
-        types.InlineKeyboardButton("×1 (10🥤)", callback_data="spin_1"),
-        types.InlineKeyboardButton("×5 (45🥤)", callback_data="spin_5"),
-        types.InlineKeyboardButton("×10 (90🥤)", callback_data="spin_10")
-    )
-    return markup
-
-def difficulty_keyboard():
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    markup.add(
-        types.InlineKeyboardButton("Easy", callback_data="pve_easy"),
-        types.InlineKeyboardButton("Normal", callback_data="pve_normal"),
-        types.InlineKeyboardButton("Hard", callback_data="pve_hard")
-    )
-    return markup
-
-def moves_keyboard(battle_id, turn, idx, moves):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    for move in moves:
-        markup.add(types.InlineKeyboardButton(move["name"], callback_data=f"move_{battle_id}_{turn}_{idx}_{move['name']}"))
-    return markup
-
-# ================================================
-# BATTLE SYSTEM
-# ================================================
-
-def start_battle(chat_id, player1_id, player2_id=0, difficulty="normal"):
-    team1, levels1 = get_valid_team(player1_id)
-    if len(team1) < 3:
-        bot.send_message(chat_id, "You need 3 aliens to battle!")
-        return
-
-    if player2_id == 0:  # PvE
-        min_lv, max_lv = {"easy": (1,5), "normal": (4,9), "hard": (8,14)}[difficulty]
-        team2 = random.sample(ALL_ALIENS, 3)
-        levels2 = [random.randint(min_lv, max_lv) for _ in range(3)]
-    else:
-        team2, levels2 = get_valid_team(player2_id)
-        if len(team2) < 3:
-            bot.send_message(chat_id, "Opponent needs 3 aliens!")
-            return
-
-    hp1 = [get_stat(a, lv, "hp") for a, lv in zip(team1, levels1)]
-    hp2 = [get_stat(a, lv, "hp") for a, lv in zip(team2, levels2)]
-
-    c.execute('''
-        INSERT INTO battles (chat_id, player1_id, player2_id, p1_team, p1_levels, p1_hp, p2_team, p2_levels, p2_hp, current_turn)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
-    ''', (chat_id, player1_id, player2_id, json.dumps(team1), json.dumps(levels1), json.dumps(hp1),
-          json.dumps(team2), json.dumps(levels2), json.dumps(hp2), 'p1'))
-    conn.commit()
-
-    battle_id = c.lastrowid
-    bot.send_message(chat_id, f"Battle started! (ID: {battle_id})")
-    show_turn(chat_id, battle_id)
-
-def show_turn(chat_id, battle_id):
-    c.execute("SELECT * FROM battles WHERE battle_id = ?", (battle_id,))
-    row = c.fetchone()
-    if not row:
-        return
-
-    p1_team = json.loads(row[4])
-    p1_hp = json.loads(row[6])
-    p2_team = json.loads(row[7])
-    p2_hp = json.loads(row[9])
-    turn = row[10]
-    active_idx = row[11] if turn == 'p1' else row[12]
-
-    if turn == 'p1':
-        team = p1_team
-        hp = p1_hp
-        player = row[2]
-    else:
-        team = p2_team
-        hp = p2_hp
-        player = row[3]
-
-    active = team[active_idx]
-    moves = ALIENS.get(active, {}).get("moves", [])
-
-    text = f"**{turn.upper()} Turn**\nActive: {active} HP: {hp[active_idx]}\nChoose action:"
-    markup = moves_keyboard(battle_id, turn, active_idx, moves)
-
-    bot.send_message(chat_id, text, reply_markup=markup)
-
-def process_move(battle_id, turn, idx, move_name, chat_id):
-    # Very simplified battle logic - expand as needed
-    c.execute("SELECT * FROM battles WHERE battle_id = ?", (battle_id,))
-    row = c.fetchone()
-
-    if not row:
-        return
-
-    # Get current state
-    if turn == 'p1':
-        team = json.loads(row[4])
-        hp = json.loads(row[6])
-        opp_hp = json.loads(row[9])
-    else:
-        team = json.loads(row[7])
-        hp = json.loads(row[9])
-        opp_hp = json.loads(row[6])
-
-    active = team[idx]
-    move = next((m for m in ALIENS.get(active, {}).get("moves", []) if m["name"] == move_name), None)
-    if not move:
-        bot.send_message(chat_id, "Invalid move!")
-        return
-
-    damage = random.randint(30, 70)  # Very basic damage
-    opp_hp[0] -= damage  # Hits first enemy alien
-    opp_hp[0] = max(0, opp_hp[0])
-
-    # Update DB
-    if turn == 'p1':
-        c.execute("UPDATE battles SET p2_hp = ? WHERE battle_id = ?", (json.dumps(opp_hp), battle_id))
-    else:
-        c.execute("UPDATE battles SET p1_hp = ? WHERE battle_id = ?", (json.dumps(opp_hp), battle_id))
-    conn.commit()
-
-    bot.send_message(chat_id, f"{active} used {move_name}! Dealt {damage} damage!")
-
-    # Check win
-    if all(h <= 0 for h in opp_hp):
-        bot.send_message(chat_id, f"{'Player 1' if turn == 'p1' else 'Player 2'} WINS!")
-        c.execute("DELETE FROM battles WHERE battle_id = ?", (battle_id,))
-        conn.commit()
-    else:
-        # Switch turn
-        new_turn = 'p2' if turn == 'p1' else 'p1'
-        c.execute("UPDATE battles SET current_turn = ? WHERE battle_id = ?", (new_turn, battle_id))
-        conn.commit()
-        show_turn(chat_id, battle_id)
-
-# ================================================
-# HANDLERS
-# ================================================
-
-@bot.message_handler(commands=['start'])
-def start(message):
-    user_id = message.from_user.id
-    username = message.from_user.username or message.from_user.first_name
-    c.execute("INSERT OR REPLACE INTO users (user_id, username) VALUES (?, ?)", (user_id, username))
-    conn.commit()
-    bot.reply_to(message, "Welcome to Ben 10 Bot!", reply_markup=main_menu())
-
-@bot.message_handler(func=lambda m: m.text == "Spin 🎰")
-def spin_menu(message):
-    user = get_user(message.from_user.id)
-    text = f"You have **{user['smoothies']}** smoothies\nChoose spin count:"
-    bot.reply_to(message, text, reply_markup=spin_keyboard())
-
-@bot.message_handler(func=lambda m: m.text == "Battle ⚔️")
-def battle_menu(message):
-    if len(get_valid_team(message.from_user.id)) < 3:
-        bot.reply_to(message, "You need 3 aliens in your team!")
-        return
-    bot.reply_to(message, "Choose difficulty:", reply_markup=difficulty_keyboard())
-
-@bot.message_handler(func=lambda m: m.text == "Profile 👤")
+# --- PROFILE & LAB ---
+@bot.message_handler(commands=['profile'])
 def profile(message):
-    user = get_user(message.from_user.id)
-    team = ", ".join(get_team(message.from_user.id)) or "Empty"
-    text = f"**Profile**\nCoins: {user['coins']}\nSmoothies: {user['smoothies']}\nTeam: {team}"
-    bot.reply_to(message, text)
+    coins, smoothies = get_user_data(message.from_user.id)
+    text = f"👤 <b>OMNITRIX CARRIER</b>\n\n🪙 Coins: <code>{coins}</code>\n🥤 Smoothies: <code>{smoothies}</code>"
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("🧪 DNA Lab", callback_data="view_lab"))
+    bot.send_message(message.chat.id, text, reply_markup=markup)
 
-@bot.message_handler(func=lambda m: m.text == "Team 🛠")
-def team_handler(message):
-    team = get_team(message.from_user.id)
-    text = "Your team:\n" + "\n".join(f"Slot {i+1}: {t or 'Empty'}" for i, t in enumerate(team))
-    bot.reply_to(message, text + "\nUse /set_team <slot> <alien> to change")
-
-@bot.message_handler(commands=['set_team'])
-def set_team_cmd(message):
-    args = message.text.split()
-    if len(args) != 3:
-        bot.reply_to(message, "Usage: /set_team <1-3> <alien_name>")
-        return
-    try:
-        slot = int(args[1])
-        alien = args[2].lower()
-        if slot not in [1,2,3]:
-            raise ValueError
-        if alien not in ALL_ALIENS or not has_alien(message.from_user.id, alien):
-            bot.reply_to(message, "Invalid or unowned alien!")
-            return
-        set_team_slot(message.from_user.id, slot, alien)
-        bot.reply_to(message, f"Set slot {slot} to {alien}")
-    except:
-        bot.reply_to(message, "Invalid slot number!")
-
-@bot.callback_query_handler(func=lambda call: True)
-def callback(call):
+@bot.callback_query_handler(func=lambda call: call.data == "view_lab")
+def view_lab(call):
     user_id = call.from_user.id
+    c.execute("SELECT alien, dna FROM user_dna WHERE user_id = ? AND dna > 0", (user_id,))
+    rows = c.fetchall()
+    text = "🧪 <b>DNA REPOSITORY</b>\n\n"
+    markup = types.InlineKeyboardMarkup()
+    if not rows: text += "No DNA collected yet."
+    for alien, amt in rows:
+        text += f"🧬 {alien.title()}: {amt}/100\n"
+        if amt >= 100:
+            markup.add(types.InlineKeyboardButton(f"Unlock {alien.title()}", callback_data=f"unlock_{alien}"))
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
 
-    if call.data.startswith("spin_"):
-        try:
-            count = int(call.data.split("_")[1])
-            cost = SPIN_COSTS.get(count)
-            user = get_user(user_id)
-            if user["smoothies"] < cost:
-                bot.answer_callback_query(call.id, "Not enough smoothies!", show_alert=True)
-                return
-            update_user(user_id, smoothies=user["smoothies"] - cost)
-            results = [roll_spin(user_id) for _ in range(count)]
-            text = f"**{count}× Spin Results**\n\n" + "\n".join(results)
-            bot.edit_message_text(text, call.message.chat.id, call.message.id, reply_markup=spin_keyboard())
-        except:
-            bot.answer_callback_query(call.id, "Error", show_alert=True)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("unlock_"))
+def unlock_alien(call):
+    alien = call.data.split("_")[1]
+    user_id = call.from_user.id
+    c.execute("SELECT dna FROM user_dna WHERE user_id = ? AND alien = ?", (user_id, alien))
+    dna = c.fetchone()[0]
+    if dna >= 100:
+        c.execute("UPDATE user_dna SET dna = dna - 100 WHERE user_id = ? AND alien = ?", (user_id, alien))
+        c.execute("INSERT OR IGNORE INTO user_aliens (user_id, alien) VALUES (?, ?)", (user_id, alien))
+        conn.commit()
+        bot.answer_callback_query(call.id, f"🎉 {alien.title()} Unlocked!")
+        view_lab(call)
 
-    elif call.data.startswith("pve_"):
-        diff = call.data.split("_")[1]
-        start_battle(call.message.chat.id, user_id, difficulty=diff)
-        bot.delete_message(call.message.chat.id, call.message.id)
+# --- STATS & IMAGE ---
+@bot.message_handler(commands=['set_image'])
+def set_image(message):
+    if not message.reply_to_message or not message.reply_to_message.photo:
+        return bot.reply_to(message, "Reply to a photo with <code>/set_image alien_name</code>")
+    args = message.text.split()
+    if len(args) < 2: return
+    alien = args[1].lower()
+    file_id = message.reply_to_message.photo[-1].file_id
+    c.execute("INSERT OR REPLACE INTO user_alien_images VALUES (?, ?, ?)", (message.from_user.id, alien, file_id))
+    conn.commit()
+    bot.reply_to(message, f"✅ Image set for {alien}!")
 
-    elif call.data.startswith("move_"):
-        parts = call.data.split("_")
-        battle_id = int(parts[1])
-        turn = parts[2]
-        idx = int(parts[3])
-        move_name = "_".join(parts[4:])
-        process_move(battle_id, turn, idx, move_name, call.message.chat.id)
+@bot.message_handler(commands=['stats'])
+def show_stats(message):
+    args = message.text.split()
+    if len(args) < 2: return
+    alien = args[1].lower()
+    user_id = message.from_user.id
+    
+    c.execute("SELECT level FROM user_aliens WHERE user_id = ? AND alien = ?", (user_id, alien))
+    res = c.fetchone()
+    if not res: return bot.reply_to(message, "You don't own this alien.")
+    
+    lvl = res[0]
+    data = alien_registry.get(alien, {'hp': 100, 'atk': 10, 'def': 10, 'moves': []})
+    hp = scale_stat(data['hp'], lvl)
+    atk = scale_stat(data['atk'], lvl)
+    
+    text = f"👽 <b>{alien.upper()}</b>\n⭐ Level: {lvl}/15\n❤️ HP: {hp}\n⚔️ ATK: {atk}\n\n<b>MOVES:</b>\n"
+    for m in data['moves']:
+        text += f"{'✅' if lvl >= m['lvl'] else '🔒'} {m['name']} (Lv.{m['lvl']})\n"
 
-# Admin command
-@bot.message_handler(func=lambda m: m.text.startswith('.') and m.from_user.id == OWNER_ID)
-def admin_command(message):
-    if not message.reply_to_message:
-        bot.reply_to(message, "Reply to target user!")
-        return
+    markup = types.InlineKeyboardMarkup()
+    if lvl < 15:
+        markup.add(types.InlineKeyboardButton(f"Level Up ({lvl*200} 🪙)", callback_data=f"lvlup_{alien}"))
+    
+    c.execute("SELECT file_id FROM user_alien_images WHERE user_id = ? AND alien = ?", (user_id, alien))
+    img = c.fetchone()
+    if img: bot.send_photo(message.chat.id, img[0], caption=text, reply_markup=markup)
+    else: bot.send_message(message.chat.id, text, reply_markup=markup)
 
-    target = message.reply_to_message.from_user.id
-    parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Usage: .add <coins|smoothies|alien> <value>")
-        return
-
-    resource = parts[1].lower()
-    try:
-        value = int(parts[2])
-    except:
-        bot.reply_to(message, "Value must be number")
-        return
-
-    user = get_user(target)
-
-    if resource == "coins":
-        update_user(target, coins=user["coins"] + value)
-    elif resource == "smoothies":
-        update_user(target, smoothies=user["smoothies"] + value)
-    elif resource == "alien":
-        if 1 <= value <= len(ALL_ALIENS):
-            unlock_or_level_alien(target, ALL_ALIENS[value-1])
-        else:
-            bot.reply_to(message, "Invalid alien number")
-            return
+@bot.callback_query_handler(func=lambda call: call.data.startswith("lvlup_"))
+def level_up_callback(call):
+    alien = call.data.split("_")[1]
+    user_id = call.from_user.id
+    c.execute("SELECT level FROM user_aliens WHERE user_id = ? AND alien = ?", (user_id, alien))
+    lvl = c.fetchone()[0]
+    cost = lvl * 200
+    coins, _ = get_user_data(user_id)
+    
+    if coins >= cost:
+        c.execute("UPDATE users SET coins = coins - ? WHERE user_id = ?", (cost, user_id))
+        c.execute("UPDATE user_aliens SET level = level + 1 WHERE user_id = ? AND alien = ?", (user_id, alien))
+        conn.commit()
+        bot.answer_callback_query(call.id, f"Level Up! Now Lv.{lvl+1}")
+        # Refresh stats view (requires re-sending or editing)
     else:
-        bot.reply_to(message, "Unknown resource")
+        bot.answer_callback_query(call.id, "Not enough coins!", show_alert=True)
+
+# --- BATTLE BOARD & LOGIC ---
+@bot.message_handler(commands=['pve'])
+def start_pve(message):
+    user_id = message.from_user.id
+    c.execute("SELECT alien, level FROM user_aliens WHERE user_id = ? LIMIT 1", (user_id,))
+    p_alien = c.fetchone()
+    if not p_alien: return bot.reply_to(message, "You need at least one alien!")
+    
+    e_name = random.choice(list(alien_registry.keys()))
+    e_data = alien_registry[e_name]
+    
+    active_battles[user_id] = {
+        'p_name': p_alien[0], 'p_lvl': p_alien[1], 'p_hp': scale_stat(alien_registry[p_alien[0]]['hp'], p_alien[1]),
+        'e_name': e_name, 'e_hp': e_data['hp'], 'turn': 'player'
+    }
+    send_battle_screen(message.chat.id, user_id)
+
+def send_battle_screen(chat_id, user_id, message_id=None):
+    b = active_battles[user_id]
+    text = (f"<b>BATTLE FIELD</b>\n━━━━━━━━━━━━━━━\n"
+            f"👿 <b>{b['e_name'].upper()}</b>\nHP: {'❤️' * (b['e_hp']//20)} ({b['e_hp']})\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"👤 <b>{b['p_name'].upper()}</b>\nHP: {'💚' * (b['p_hp']//20)} ({b['p_hp']})\n"
+            f"━━━━━━━━━━━━━━━")
+    
+    markup = types.InlineKeyboardMarkup()
+    moves = [m for m in alien_registry[b['p_name']]['moves'] if b['p_lvl'] >= m['lvl']]
+    row = [types.InlineKeyboardButton(m['name'], callback_data=f"atk_{m['name']}") for m in moves[:3]]
+    markup.row(*row)
+    markup.add(types.InlineKeyboardButton("🏃 Run", callback_data="run_battle"))
+    
+    if message_id: bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
+    else: bot.send_message(chat_id, text, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("atk_"))
+def handle_battle_attack(call):
+    user_id = call.from_user.id
+    if user_id not in active_battles: return
+    
+    b = active_battles[user_id]
+    move_name = call.data.split("_")[1]
+    
+    # Player Move
+    move_data = next(m for m in alien_registry[b['p_name']]['moves'] if m['name'] == move_name)
+    dmg = move_data['pwr'] + (b['p_lvl'] * 2)
+    b['e_hp'] -= dmg
+    
+    if b['e_hp'] <= 0:
+        bot.edit_message_text("🏆 <b>VICTORY!</b>\nYou won 50 coins and 5 DNA!", call.message.chat.id, call.message.message_id)
+        c.execute("UPDATE users SET coins = coins + 50 WHERE user_id = ?", (user_id,))
+        c.execute("INSERT OR REPLACE INTO user_dna (user_id, alien, dna) VALUES (?, ?, (SELECT dna FROM user_dna WHERE user_id=? AND alien=?)+5)", (user_id, b['e_name'], user_id, b['e_name']))
+        conn.commit()
+        del active_battles[user_id]
         return
 
-    bot.reply_to(message, f"Added {value} {resource} to user {target}")
+    # Enemy Move
+    e_move = random.choice(alien_registry[b['e_name']]['moves'])
+    b['p_hp'] -= e_move['pwr']
+    
+    if b['p_hp'] <= 0:
+        bot.edit_message_text("💀 <b>DEFEATED!</b>\nYou retreated to the lab.", call.message.chat.id, call.message.message_id)
+        del active_battles[user_id]
+        return
 
-# ================================================
-# START BOT
-# ================================================
+    send_battle_screen(call.message.chat.id, user_id, call.message.message_id)
 
-print("Ben 10 Bot is running...")
-bot.infinity_polling()
+# --- LUCK ROYALE ---
+@bot.message_handler(commands=['luckroyale'])
+def luck_royale(message):
+    text = "✨ <b>LUCK ROYALE</b> ✨\n\n1 Spin: 10 🥤\n10 Spins: 90 🥤"
+    markup = types.InlineKeyboardMarkup()
+    markup.row(types.InlineKeyboardButton("Spin 1x", callback_data="spin_1"),
+               types.InlineKeyboardButton("Spin 10x", callback_data="spin_10"))
+    bot.send_message(message.chat.id, text, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("spin_"))
+def spin_logic(call):
+    count = int(call.data.split("_")[1])
+    user_id = call.from_user.id
+    cost = 10 if count == 1 else 90
+    _, smoothies = get_user_data(user_id)
+    
+    if smoothies < cost:
+        return bot.answer_callback_query(call.id, "Need more smoothies!", show_alert=True)
+    
+    c.execute("UPDATE users SET smoothies = smoothies - ? WHERE user_id = ?", (cost, user_id))
+    results = []
+    for _ in range(count):
+        loot = random.choices(["coins", "dna", "smoothie"], weights=[50, 40, 10])[0]
+        if loot == "coins":
+            amt = random.randint(50, 200)
+            c.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (amt, user_id))
+            results.append(f"🪙 {amt} Coins")
+        elif loot == "dna":
+            alien = random.choice(list(alien_registry.keys()))
+            amt = random.randint(5, 15)
+            c.execute("INSERT OR REPLACE INTO user_dna (user_id, alien, dna) VALUES (?, ?, (SELECT COALESCE((SELECT dna FROM user_dna WHERE user_id=? AND alien=?),0))+?)", (user_id, alien, user_id, alien, amt))
+            results.append(f"🧬 {amt} {alien.title()} DNA")
+    
+    conn.commit()
+    bot.edit_message_text(f"🎰 <b>RESULTS</b>\n\n" + "\n".join(results), call.message.chat.id, call.message.message_id)
+
+# --- SYSTEM ---
+@bot.message_handler(commands=['update'])
+def update_bot(message):
+    if message.from_user.id != OWNER_ID: return
+    bot.reply_to(message, "🚀 <b>Downloading Update...</b>")
+    r = requests.get(GITHUB_URL)
+    with open(__file__, 'wb') as f: f.write(r.content)
+    os.execv(sys.executable, ['python'] + sys.argv)
+
+if __name__ == '__main__':
+    print("Bot is alive...")
+    bot.infinity_polling()
