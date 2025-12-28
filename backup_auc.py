@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-import os, asyncio, time, json, re, zipfile, shutil, logging, sys
+import os
+import asyncio
+import time
+import json
+import re
+import zipfile
+import shutil
+import logging
+import sys
 from datetime import datetime, timedelta
 from telethon import TelegramClient, events, Button, functions
 from telethon.tl.types import PhotoStrippedSize
@@ -28,6 +36,7 @@ LOG_FILE    = "bot.log"
 ADMIN_FILE  = "admins.json"
 CACHE_INFO  = os.path.join(CACHE_DIR, "cache_info.json")
 PHONES_FILE = os.path.join(SESSION_DIR, "phones.json")
+METADATA_FILE = "metadata.json"  # Used inside export/import zip
 
 for d in [SESSION_DIR, CACHE_DIR, SAITAMA_DIR, TEMP_DIR]:
     os.makedirs(d, exist_ok=True)
@@ -96,14 +105,14 @@ async def load_and_connect_all_sessions():
     loaded = 0
     failed = 0
     
-    # Load phones
+    # Load phones from phones.json
     phones_db = {}
     if os.path.exists(PHONES_FILE):
-        with open(PHONES_FILE, "r") as f:
-            try:
+        try:
+            with open(PHONES_FILE, "r") as f:
                 phones_db = json.load(f)
-            except:
-                phones_db = {}
+        except:
+            phones_db = {}
     
     for filename in os.listdir(SESSION_DIR):
         if not filename.endswith(".session"):
@@ -116,7 +125,6 @@ async def load_and_connect_all_sessions():
             session_path = os.path.join(SESSION_DIR, uid_str)
             client = TelegramClient(session_path, API_ID, API_HASH)
             
-            # Very important: try to connect
             await client.connect()
             
             if not await client.is_user_authorized():
@@ -124,11 +132,10 @@ async def load_and_connect_all_sessions():
                 await client.disconnect()
                 continue
                 
-            # Successfully connected & authorized
             USER_DATA[uid] = {
                 "client": client,
                 "phone": phones_db.get(str(uid), "Unknown (Loaded)"),
-                "chatid": None,                   # Will be asked again or saved elsewhere if needed
+                "chatid": None,  # Will be loaded from metadata or set manually
                 "guessing": False,
                 "handlers_registered": False,
                 "stats": {
@@ -141,7 +148,7 @@ async def load_and_connect_all_sessions():
                 "last_guess_time": 0
             }
             
-            log_msg(f"✓ Successfully reconnected session for user {uid}")
+            log_msg(f"✓ Reconnected session for user {uid}")
             loaded += 1
             
         except Exception as e:
@@ -300,7 +307,6 @@ async def finish_login(client, phone, uid, msg):
     })
     USER_DATA[uid].pop('login_in_progress', None)
 
-    # Save phone
     save_phones()
 
     await bot.send_message(OWNER_ID, f"🔔 **NEW LOGIN**\n━━━━━━━━━━━━━━━━\n**User:** {user_name} (`{uid}`)\n**Phone:** `{phone}`")
@@ -356,19 +362,15 @@ async def cgc_auto(event):
             megagroup=True
         ))
         chat = result.chats[0]
-        full_id = -1000000000000 - chat.id  # Correct supergroup ID format
+        full_id = -1000000000000 - chat.id
 
-        # Invite the Pokémon bot
         await client(functions.channels.InviteToChannelRequest(
             channel=chat,
             users=[POKEMON_BOT_USERNAME]
         ))
 
-        # Generate a proper private invite link
-        invite = await client(functions.messages.ExportChatInviteRequest(
-            peer=chat
-        ))
-        invite_link = invite.link  # e.g., https://t.me/+xxxxxxxxxxxxxxxx
+        invite = await client(functions.messages.ExportChatInviteRequest(peer=chat))
+        invite_link = invite.link
 
         USER_DATA[uid]["chatid"] = full_id
 
@@ -378,14 +380,13 @@ async def cgc_auto(event):
             f"🏷 **Title:** `{chat.title}`\n"
             f"🆔 **Group ID:** `{full_id}`\n"
             f"━━━━━━━━━━━━━━━━\n"
-            f"🤖 @HeXamonbot has been added.\n"
-            f"You are now ready to guess Pokémon!",
+            f"🤖 @HeXamonbot added.\nReady to guess!",
             buttons=[
                 [Button.url("🌐 Open Group", url=invite_link)],
                 [Button.inline("🚀 Start Guessing", data=b"start")]
             ]
         )
-        log_msg(f"Auto group created for user {uid}: {full_id} | Invite: {invite_link}")
+        log_msg(f"Auto group created for user {uid}: {full_id}")
     except Exception as e:
         await event.edit(f"❌ **Failed to create group:**\n`{str(e)}`")
         log_msg(f"Auto group error [{uid}]: {e}", "error")
@@ -396,7 +397,7 @@ async def cgc_manual_prompt(event):
     await event.edit(
         "✍️ **Manual Group Setup**\n\n"
         "Send the group ID (e.g., `-1001234567890`)\n\n"
-        "**Tip:** Forward a message from the group to @userinfobot to find the ID.",
+        "**Tip:** Forward a message from the group to @userinfobot",
         buttons=[[Button.inline("🔙 Back", data=b"cgc_menu")]]
     )
 
@@ -412,7 +413,7 @@ async def cgc_manual_prompt(event):
             chatid = int(ev.raw_text.strip())
             USER_DATA[uid]["chatid"] = chatid
             await ev.reply(
-                f"✅ **Group Set Successfully!**\n━━━━━━━━━━━━━━━━\n🆔 **ID:** `{chatid}`\n━━━━━━━━━━━━━━━━\nUse /start to begin",
+                f"✅ **Group Set!**\n━━━━━━━━━━━━━━━━\n🆔 **ID:** `{chatid}`\nUse /start",
                 buttons=[[Button.inline("🚀 Start Guessing", data=b"start")]]
             )
         except:
@@ -423,7 +424,7 @@ async def cgc_cancel(event):
     await event.edit("❌ **Group setup cancelled.**")
 
 # ============================================= #
-#               GUESSING LOOP & HANDLERS         #
+#               GUESSING LOGIC                  #
 # ============================================= #
 async def guessing_loop(ud, uid):
     client = ud["client"]
@@ -433,6 +434,120 @@ async def guessing_loop(ud, uid):
         await asyncio.sleep(2.5)
         if time.time() - ud.get("last_guess_time", 0) > 8:
             await send_guess(client, chatid, uid)
+
+# ============================================= #
+#              SESSION EXPORT / IMPORT          #
+# ============================================= #
+
+@bot.on(events.NewMessage(pattern="/sessionexport"))
+async def session_export(event):
+    if not is_owner(event.sender_id):
+        await event.reply("❌ **Owner only.**")
+        return
+
+    session_files = [f for f in os.listdir(SESSION_DIR) if f.endswith(".session")]
+    if not session_files:
+        await event.reply("⚠️ **No sessions to export.**")
+        return
+
+    zip_path = os.path.join(TEMP_DIR, "sessions_export.zip")
+    try:
+        metadata = {"users": {}}
+        for uid_str in [f[:-8] for f in session_files]:
+            uid = int(uid_str)
+            if uid in USER_DATA:
+                data = USER_DATA[uid]
+                metadata["users"][str(uid)] = {
+                    "phone": data.get("phone"),
+                    "chatid": data.get("chatid")
+                }
+
+        temp_meta = os.path.join(TEMP_DIR, METADATA_FILE)
+        with open(temp_meta, "w") as f:
+            json.dump(metadata, f, indent=2)
+
+        with zipfile.ZipFile(zip_path, 'w') as z:
+            for f in session_files:
+                z.write(os.path.join(SESSION_DIR, f), f)
+            z.write(temp_meta, METADATA_FILE)
+
+        await bot.send_file(
+            event.sender_id,
+            zip_path,
+            caption=f"📦 **Full Export**\n"
+                    f"• {len(session_files)} sessions\n"
+                    f"• Phones & groups included\n"
+                    f"Ready for import + reboot"
+        )
+        await event.reply("📩 **Export sent to your DM!**")
+        log_msg(f"Full export created: {len(session_files)} users")
+
+    except Exception as e:
+        await event.reply(f"❌ **Export failed:** {str(e)}")
+        log_msg(f"Export error: {e}", "error")
+    finally:
+        for path in [zip_path, temp_meta]:
+            if os.path.exists(path):
+                os.remove(path)
+
+@bot.on(events.NewMessage(pattern="/sessionimport"))
+async def session_import(event):
+    if not is_owner(event.sender_id):
+        await event.reply("❌ **Owner only.**")
+        return
+
+    if not event.is_reply:
+        await event.reply("⚠️ **Reply to sessions_export.zip**")
+        return
+
+    reply = await event.get_reply_message()
+    if not reply.document or not reply.file.name.lower().endswith(".zip"):
+        await event.reply("⚠️ **Must be a .zip file**")
+        return
+
+    zip_path = await reply.download_media(TEMP_DIR)
+    imported_sessions = 0
+    restored_metadata = 0
+
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as z:
+            # Import session files
+            for member in z.namelist():
+                if member.endswith(".session"):
+                    filename = os.path.basename(member)
+                    target = os.path.join(SESSION_DIR, filename)
+                    with z.open(member) as source, open(target, "wb") as dest:
+                        shutil.copyfileobj(source, dest)
+                    imported_sessions += 1
+
+            # Import metadata
+            if METADATA_FILE in z.namelist():
+                with z.open(METADATA_FILE) as mf:
+                    metadata = json.load(mf)
+                    if "users" in metadata:
+                        for uid_str, info in metadata["users"].items():
+                            uid = int(uid_str)
+                            if uid in USER_DATA:
+                                if "phone" in info:
+                                    USER_DATA[uid]["phone"] = info["phone"]
+                                if "chatid" in info and info["chatid"]:
+                                    USER_DATA[uid]["chatid"] = info["chatid"]
+                                restored_metadata += 1
+
+        msg = f"✅ **Import successful!**\n"
+        msg += f"• {imported_sessions} session files imported\n"
+        if restored_metadata > 0:
+            msg += f"• Metadata restored for {restored_metadata} users (phones + groups)\n"
+        msg += "Now run **/reboot** to auto-connect everything."
+        await event.reply(msg)
+        log_msg(f"Imported {imported_sessions} sessions | Metadata for {restored_metadata} users")
+
+    except Exception as e:
+        await event.reply(f"❌ **Import failed:** {str(e)}")
+        log_msg(f"Import error: {e}", "error")
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
 
 # ============================================= #
 #               /START & /STOP                   #
@@ -807,82 +922,6 @@ async def get_ids(event):
         f"👤 **Your ID:** `{event.sender_id}`\n"
         "━━━━━━━━━━━━━━━━"
     )
-
-@bot.on(events.NewMessage(pattern="/sessionexport"))
-async def session_export(event):
-    if not is_owner(event.sender_id):
-        await event.reply("❌ **Owner only.**")
-        return
-    session_files = [f for f in os.listdir(SESSION_DIR) if f.endswith(".session")]
-    if not session_files:
-        await event.reply("⚠️ **No sessions to export.**")
-        return
-    zip_path = "sessions_export.zip"
-    try:
-        with zipfile.ZipFile(zip_path, 'w') as z:
-            for f in session_files:
-                z.write(os.path.join(SESSION_DIR, f), f)
-        await bot.send_file(event.sender_id, zip_path, caption=f"📦 **Sessions Export**\n`{len(session_files)}` files")
-        await event.reply("📩 **Sent to your DM!**")
-        log_msg(f"Sessions exported by owner.")
-    except Exception as e:
-        await event.reply(f"❌ **Error:** {e}")
-        log_msg(f"Export error: {e}", "error")
-    finally:
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
-
-@bot.on(events.NewMessage(pattern="/sessionimport"))
-async def session_import(event):
-    if not is_owner(event.sender_id):
-        await event.reply("❌ **Owner only.**")
-        return
-    if not event.is_reply:
-        await event.reply("⚠️ **Reply to a .zip file with sessions.**")
-        return
-    reply = await event.get_reply_message()
-    if not reply.document or not reply.file.name.endswith(".zip"):
-        await event.reply("⚠️ **Reply to a .zip file.**")
-        return
-    zip_path = await reply.download_media(TEMP_DIR)
-    try:
-        import_count = 0
-        with zipfile.ZipFile(zip_path, 'r') as z:
-            for member in z.namelist():
-                if member.endswith(".session"):
-                    filename = os.path.basename(member)
-                    source = z.open(member)
-                    target_path = os.path.join(SESSION_DIR, filename)
-                    with open(target_path, "wb") as target:
-                        shutil.copyfileobj(source, target)
-                    import_count += 1
-        await event.reply(f"✅ **Imported `{import_count}` sessions!** Restart bot to load.")
-        log_msg(f"Sessions imported by owner.")
-    except Exception as e:
-        await event.reply(f"❌ **Error:** {e}")
-        log_msg(f"Import error: {e}", "error")
-    finally:
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
-
-async def begin_all_manual():
-    started = 0
-    for uid, ud in USER_DATA.items():
-        if ud.get("client") and not ud.get("guessing") and ud.get("chatid"):
-            await start_guessing(scheduler_uid=uid)  # Silent call
-            started += 1
-    return started
-
-async def finish_all_manual():
-    stopped = 0
-    for uid, ud in USER_DATA.items():
-        if ud.get("guessing"):
-            ud["guessing"] = False
-            ud["stats"]["status"] = "Stopped"
-            if ud.get("task"):
-                ud["task"].cancel()
-            stopped += 1
-    return stopped
 
 @bot.on(events.NewMessage(pattern="/begin all"))
 async def begin_all(event):
