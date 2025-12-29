@@ -295,7 +295,7 @@ class UserSessionManager:
             
             return
         
-        if "⏰ Timeover, battle terminated" in lower_text:
+        if "timeover, battle terminated" in lower_text:
             print(f"[{player_name}] ACTION: Timeout detected. Restarting venture...")
             await asyncio.sleep(2)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
