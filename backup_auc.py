@@ -6,12 +6,14 @@ import shelve
 import json
 from io import BytesIO 
 import datetime 
-import time # Import for tracking time since last save
+import time
+import zipfile
+import logging
+from pathlib import Path
 
 # ==========================================================
 # ===== CONFIG - MUST BE EDITED BEFORE RUNNING! =====
 # ==========================================================
-# ... (Configuration remains the same) ...
 API_ID = 1747534
 API_HASH = '5a2684512006853f2e48aca9652d83ea'
 BOT_TOKEN = '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y'
@@ -30,6 +32,20 @@ STATS_FILE = os.path.join(SESSION_DIR, 'stats.db')
 SAVE_INTERVAL_SECONDS = 30  # Save stats every 30 seconds max
 last_save_time = 0
 
+# Logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler("bot.log", encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+LOG_FILE = "bot.log"
+MAX_LOG_LINES = 20
+
 # ==========================================================
 # ===== Persistence and Utility Functions (Optimized) =====
 # ==========================================================
@@ -42,10 +58,10 @@ def load_configs():
             USER_CONFIGS = {k: v for k, v in db.items()} 
         with shelve.open(STATS_FILE) as db:
             USER_STATS = {k: v for k, v in db.items()} 
-        print(f"Loaded {len(USER_CONFIGS)} user configurations.")
-        print(f"Loaded {len(USER_STATS)} user stats.")
+        logger.info(f"Loaded {len(USER_CONFIGS)} user configurations.")
+        logger.info(f"Loaded {len(USER_STATS)} user stats.")
     except Exception as e:
-        print(f"Warning: Could not load configurations/stats: {e}")
+        logger.warning(f"Warning: Could not load configurations/stats: {e}")
 
 def save_configs(force=False):
     """
@@ -68,9 +84,9 @@ def save_configs(force=False):
             db.update(USER_STATS)
         
         last_save_time = current_time # Update save time only on successful save
-        # print("Configs and stats saved to disk.")
+        # logger.info("Configs and stats saved to disk.")
     except Exception as e:
-        print(f"Error saving configurations/stats: {e}")
+        logger.error(f"Error saving configurations/stats: {e}")
 
 def get_user_config(user_id):
     """Retrieves config, or initializes a new entry if none exists."""
@@ -109,7 +125,6 @@ def is_fully_configured(config):
 # ==========================================================
 
 class UserSessionManager:
-    # ... (Manager __init__ remains the same) ...
     def __init__(self, main_client):
         self.main_client = main_client
         self.active_clients = {} 
@@ -118,17 +133,16 @@ class UserSessionManager:
         self.RESULT_PATTERN = re.compile(r'✧ Result\s*:\s*(Victory|Defeat)', re.IGNORECASE)
 
     async def init_user_client(self, user_id, config):
-        # ... (Slight delay reduction for client connection) ...
         user_id_str = str(user_id)
         session_path = config['session_path']
 
         if user_id_str in self.active_clients:
             client_data = self.active_clients[user_id_str]
             if client_data['client'].is_connected():
-                print(f"User {user_id_str} client is already connected.")
+                logger.info(f"User {user_id_str} client is already connected.")
                 return client_data['client']
             else:
-                print(f"User {user_id_str} client was disconnected. Reconnecting.")
+                logger.info(f"User {user_id_str} client was disconnected. Reconnecting.")
                 try:
                     await client_data['client'].disconnect()
                 except:
@@ -141,7 +155,6 @@ class UserSessionManager:
                 await user_client.connect() 
                 
                 if user_client.is_connected():
-                    # REDUCED DELAY: Wait 2 seconds for stability
                     await asyncio.sleep(2) 
                     if user_client.is_connected():
                         self.register_game_handlers(user_client, user_id_str)
@@ -151,24 +164,22 @@ class UserSessionManager:
                             'active': True,
                             'venture_active': False 
                         }
-                        print(f"User {user_id_str} client re-initialized and connected on attempt {attempt}.")
+                        logger.info(f"User {user_id_str} client re-initialized and connected on attempt {attempt}.")
                         return user_client
                 
-                print(f"Connection failed on attempt {attempt}. Retrying in 2 seconds...")
+                logger.info(f"Connection failed on attempt {attempt}. Retrying in 2 seconds...")
                 try:
                     await user_client.disconnect()
                 except:
                     pass
-                # REDUCED DELAY: Wait 2 seconds before retrying
                 await asyncio.sleep(2) 
                 
             except Exception as e:
-                print(f"Error initializing client for user {user_id_str} on attempt {attempt}: {e}")
+                logger.error(f"Error initializing client for user {user_id_str} on attempt {attempt}: {e}")
                 await asyncio.sleep(2)
         
         return None
         
-    # ... (register_game_handlers and start/stop_venture_loop remain the same) ...
     def register_game_handlers(self, user_client, user_id_str):
         """Registers the game bot message handlers for a specific user client."""
 
@@ -182,7 +193,7 @@ class UserSessionManager:
         user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
         user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
         
-        print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
+        logger.info(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
 
 
     async def start_venture_loop(self, user_id):
@@ -196,7 +207,7 @@ class UserSessionManager:
         
         if not client_data['venture_active']:
             client_data['venture_active'] = True
-            print(f"User {user_id_str}: Starting venture loop.")
+            logger.info(f"User {user_id_str}: Starting venture loop.")
             
             await client.send_message(GAME_BOT_ID, VENTURE_COMMAND)
             return True, "Venture automation started. Sent initial `/venture`."
@@ -253,16 +264,14 @@ class UserSessionManager:
             stats['gems'] += gems
             
             stats['last_updated'] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            # OPTIMIZATION: Use throttled save instead of saving on every battle report.
             save_configs() 
             
-            print(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result.capitalize() if result else 'N/A'}")
+            logger.info(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result.capitalize() if result else 'N/A'}")
         else:
-             print(f"[{get_user_config(user_id_str)['player_name']}] WARNING: Could not find parsable Coins/Gems or Result in battle report.")
+             logger.warning(f"[{get_user_config(user_id_str)['player_name']}] WARNING: Could not find parsable Coins/Gems or Result in battle report.")
 
 
     async def _game_router(self, event, user_id_str, player_name):
-        # ... (game_router remains mostly the same, with delay reductions) ...
         
         client_data = self.active_clients.get(user_id_str)
         if not client_data or not client_data['venture_active']:
@@ -271,14 +280,14 @@ class UserSessionManager:
         text = event.raw_text
         lower_text = text.lower()
         
-        print(f"\n[{player_name}] ===== NEW BOT MESSAGE RECEIVED =====")
+        logger.info(f"\n[{player_name}] ===== NEW BOT MESSAGE RECEIVED =====")
         
         config = get_user_config(user_id_str)
         boss_raid_only = config.get('boss_raid_only', False)
 
         # --- Security Check Logic ---
         if "click below to verify within 3 min" in lower_text:
-            print(f"[{player_name}] SECURITY ACTION: Verification request detected! Stopping loop.")
+            logger.info(f"[{player_name}] SECURITY ACTION: Verification request detected! Stopping loop.")
             client_data['venture_active'] = False
             await self.main_client.send_message(
                 int(user_id_str), 
@@ -289,14 +298,14 @@ class UserSessionManager:
             return
         
         if "🎄 You found an" in text:
-            print(f"[{player_name}] EVENT: Christmas gift found. Sending /venture silently.")
+            logger.info(f"[{player_name}] EVENT: Christmas gift found. Sending /venture silently.")
             await asyncio.sleep(1)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
             
             return
         
         if "timeover, battle terminated" in lower_text:
-            print(f"[{player_name}] ACTION: Timeout detected. Restarting venture...")
+            logger.info(f"[{player_name}] ACTION: Timeout detected. Restarting venture...")
             await asyncio.sleep(2)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
 
@@ -308,15 +317,14 @@ class UserSessionManager:
             
             if boss_raid_only:
                 if not is_boss:
-                    print(f"[{player_name}] ACTION: Encountered Normal Monster. **SKIPPING**.")
-                    # REDUCED DELAY: Wait 1 second before sending new venture
+                    logger.info(f"[{player_name}] ACTION: Encountered Normal Monster. **SKIPPING**.")
                     await asyncio.sleep(1) 
                     await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND) 
                     return
                 else:
-                    print(f"[{player_name}] ACTION: Encountered Boss. Clicking '⚔️ Fight'.")
+                    logger.info(f"[{player_name}] ACTION: Encountered Boss. Clicking '⚔️ Fight'.")
             else:
-                print(f"[{player_name}] ACTION: Encountered Monster. Clicking '⚔️ Fight'.")
+                logger.info(f"[{player_name}] ACTION: Encountered Monster. Clicking '⚔️ Fight'.")
 
             # Common logic for clicking 'Fight' (if not skipped)
             try:
@@ -324,34 +332,31 @@ class UserSessionManager:
                     fight_button = next((b for row in event.buttons for b in row if b.text == '⚔️ Fight'), None)
                     if fight_button:
                         await event.click(text="⚔️ Fight")
-                        # REDUCED DELAY: Wait 2 seconds after a click
                         await asyncio.sleep(2) 
-                        print(f"[{player_name}] Successfully clicked 'Fight'.")
+                        logger.info(f"[{player_name}] Successfully clicked 'Fight'.")
                     else:
-                        print(f"[{player_name}] WARNING: Encountered message received, but '⚔️ Fight' button was not found.")
+                        logger.warning(f"[{player_name}] WARNING: Encountered message received, but '⚔️ Fight' button was not found.")
                 else:
-                    print(f"[{player_name}] WARNING: Encountered message received, but no buttons were found.")
+                    logger.warning(f"[{player_name}] WARNING: Encountered message received, but no buttons were found.")
 
             except Exception as e:
-                print(f"[{player_name}] ERROR clicking 'Fight' button: {e}")
+                logger.error(f"[{player_name}] ERROR clicking 'Fight' button: {e}")
         
         elif "BATTLE ARENA" in text:
-            print(f"[{player_name}] DEBUG: Battle Arena detected. Calling battle handler...")
+            logger.debug(f"[{player_name}] DEBUG: Battle Arena detected. Calling battle handler...")
             await self._handle_battle_turn(event, text, event.message.reply_markup, player_name)
 
         elif "result" in lower_text:
-            print(f"[{player_name}] ACTION: 'Result' detected. Parsing report and sending {VENTURE_COMMAND}.")
+            logger.info(f"[{player_name}] ACTION: 'Result' detected. Parsing report and sending {VENTURE_COMMAND}.")
             await self._parse_battle_report(user_id_str, text)
             
-            # REDUCED DELAY: Wait 2 seconds before sending new venture
             await asyncio.sleep(2)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
         
-        print(f"[{player_name}] ====================================\n")
+        logger.info(f"[{player_name}] ====================================\n")
 
 
     async def _handle_battle_turn(self, event, text, buttons, player_name):
-        # ... (battle handler remains mostly the same, with delay reduction) ...
         
         turn_pattern = rf"🌀 Turn: {re.escape(player_name)} \((.*?)\)"
         turn_match = re.search(turn_pattern, text)
@@ -364,12 +369,12 @@ class UserSessionManager:
         status_match = re.search(char_status_pattern, text)
         
         if not status_match or not buttons:
-            print(f"[{player_name}] WARNING: My turn with {character_name}, but couldn't parse cooldowns or buttons missing.")
+            logger.warning(f"[{player_name}] WARNING: My turn with {character_name}, but couldn't parse cooldowns or buttons missing.")
             return
 
         skill_cd = int(status_match.group(1))
         ult_cd = int(status_match.group(2))
-        print(f"[{player_name}] ACTION: My turn with {character_name}. (Skill CD: {skill_cd}, Ult CD: {ult_cd})")
+        logger.info(f"[{player_name}] ACTION: My turn with {character_name}. (Skill CD: {skill_cd}, Ult CD: {ult_cd})")
 
 
         buttons_flat = [b for row in buttons.rows for b in row.buttons]
@@ -380,7 +385,6 @@ class UserSessionManager:
         
         has_action_buttons = btn_ultimate or btn_skill or btn_basic
         
-        # REDUCED DELAY: Wait 2 seconds before clicking
         await asyncio.sleep(2) 
         
         try:
@@ -389,17 +393,17 @@ class UserSessionManager:
                 action_clicked = False
                 
                 if btn_ultimate and ult_cd == 0:
-                    print(f"[{player_name}] DECISION: Using Ultimate: {btn_ultimate.text}")
+                    logger.info(f"[{player_name}] DECISION: Using Ultimate: {btn_ultimate.text}")
                     await event.click(text=btn_ultimate.text) 
                     action_clicked = True
                     
                 elif btn_skill and skill_cd == 0:
-                    print(f"[{player_name}] DECISION: Using Skill: {btn_skill.text}")
+                    logger.info(f"[{player_name}] DECISION: Using Skill: {btn_skill.text}")
                     await event.click(text=btn_skill.text)
                     action_clicked = True
                     
                 elif btn_basic and not action_clicked:
-                    print(f"[{player_name}] DECISION: Using Basic Attack: {btn_basic.text}")
+                    logger.info(f"[{player_name}] DECISION: Using Basic Attack: {btn_basic.text}")
                     await event.click(text=btn_basic.text)
                     action_clicked = True
             
@@ -409,13 +413,130 @@ class UserSessionManager:
                 target_button = next((b for b in buttons_flat if b.text not in non_target_buttons), None)
                 
                 if target_button:
-                    print(f"[{player_name}] DECISION: Attacking target: {target_button.text}")
+                    logger.info(f"[{player_name}] DECISION: Attacking target: {target_button.text}")
                     await event.click(text=target_button.text)
                 else:
-                    print(f"[{player_name}] DEBUG: Target Phase: No valid target button found. Waiting for next message.")
+                    logger.debug(f"[{player_name}] DEBUG: Target Phase: No valid target button found. Waiting for next message.")
 
         except Exception as e:
-            print(f"[{player_name}] FATAL ERROR clicking battle button: {e}. Check button format.")
+            logger.error(f"[{player_name}] FATAL ERROR clicking battle button: {e}. Check button format.")
+
+
+# ==========================================================
+# ===== ZIP Session Export / Import =====
+# ==========================================================
+
+async def export_full_session(event):
+    user_id_str = str(event.sender_id)
+    config = get_user_config(user_id_str)
+
+    if not is_fully_configured(config):
+        await event.reply("❌ Cannot export. Need player name, chat id and active session file.")
+        return
+
+    session_path = config['session_path']
+    if not os.path.exists(session_path):
+        await event.reply("❌ Session file not found.")
+        return
+
+    zip_buffer = BytesIO()
+    zip_buffer.name = f"mytharena_session_{user_id_str}.zip"
+
+    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+        # Session file
+        zf.write(session_path, Path(session_path).name)
+
+        # Config json
+        config_data = {
+            'player_name': config['player_name'],
+            'chat_id': config['chat_id'],
+            'boss_raid_only': config.get('boss_raid_only', False)
+        }
+        config_json = json.dumps(config_data, indent=2)
+        zf.writestr("config.json", config_json)
+
+    zip_buffer.seek(0)
+    await event.reply(
+        "🎁 **Full session export ready!**\n\n"
+        "This ZIP contains:\n"
+        "• Your .session file\n"
+        "• Player name & chat configuration\n\n"
+        "Use `/sessionimport` by **replying** to this message on another bot instance.",
+        file=zip_buffer
+    )
+
+async def import_full_session(event):
+    if not event.is_reply:
+        await event.reply("❌ Please **reply** to the ZIP file with `/sessionimport`")
+        return
+
+    reply_msg = await event.get_reply_message()
+    if not reply_msg.file or not reply_msg.file.name.lower().endswith('.zip'):
+        await event.reply("❌ You must reply to a **.zip** file")
+        return
+
+    user_id_str = str(event.sender_id)
+    config = get_user_config(user_id_str)
+
+    try:
+        zip_bytes = await reply_msg.download_media(bytes)
+        zip_buffer = BytesIO(zip_bytes)
+
+        with zipfile.ZipFile(zip_buffer, 'r') as zf:
+            # Extract config first
+            if "config.json" not in zf.namelist():
+                await event.reply("❌ Invalid session package: missing config.json")
+                return
+
+            config_data = json.loads(zf.read("config.json").decode('utf-8'))
+            config['player_name'] = config_data.get('player_name')
+            config['chat_id'] = config_data.get('chat_id')
+            config['boss_raid_only'] = config_data.get('boss_raid_only', False)
+
+            # Find .session file
+            session_files = [f for f in zf.namelist() if f.endswith('.session')]
+            if not session_files:
+                await event.reply("❌ Invalid session package: no .session file found")
+                return
+
+            session_filename = session_files[0]
+            new_session_path = os.path.join(SESSION_DIR, f"{user_id_str}.session")
+
+            # Extract session file
+            with zf.open(session_filename) as src, open(new_session_path, 'wb') as dst:
+                dst.write(src.read())
+
+            config['session_path'] = new_session_path
+
+        save_configs(force=True)
+        await event.reply(
+            "🎉 **Session imported successfully!**\n\n"
+            f"Player: `{config['player_name']}`\n"
+            f"Chat ID: `{config['chat_id']}`\n"
+            f"Boss-only mode: {'ON' if config.get('boss_raid_only') else 'OFF'}\n\n"
+            "Now you can use **/start_venture_loop** (no need to login again!)"
+        )
+
+    except Exception as e:
+        logger.error(f"Session import error: {e}", exc_info=True)
+        await event.reply(f"❌ Error during import: {str(e)}")
+
+
+# ==========================================================
+# ===== LOG VIEWER =====
+# ==========================================================
+
+def get_recent_logs(lines_count=MAX_LOG_LINES):
+    if not os.path.exists(LOG_FILE):
+        return "No log file found yet."
+
+    try:
+        with open(LOG_FILE, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        recent = lines[-lines_count:]
+        return ''.join(recent) or "(log is empty)"
+    except Exception as e:
+        return f"Error reading log: {e}"
 
 
 # ==========================================================
@@ -423,7 +544,6 @@ class UserSessionManager:
 # ==========================================================
 
 async def main():
-    # ... (Initialization remains the same) ...
     if BOT_TOKEN == '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y':
         print("\n\n" + "="*50)
         print("WARNING: Using the default placeholder BOT_TOKEN.")
@@ -485,73 +605,11 @@ async def main():
     # ... (session export/import remain the same, just ensure import uses force=True) ...
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
-        user_id_str = str(event.sender_id)
-        config = get_user_config(user_id_str)
-
-        if not config['player_name'] and not config['chat_id']:
-            await event.reply("❌ Cannot export. Please set your Player Name and Target Chat ID first using `/set_name` and `/set_chat`.")
-            return
-
-        export_data = {
-            'player_name': config.get('player_name'),
-            'chat_id': config.get('chat_id')
-        }
-        
-        export_json = json.dumps(export_data, indent=4)
-        file_name = f'config_session_{user_id_str}.json'
-        
-        export_file = BytesIO(export_json.encode('utf-8'))
-        export_file.name = file_name
-        
-        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance to restore your game settings (Player Name and Chat ID). Remember to run `/start_login` afterwards.', file=export_file)
+        await export_full_session(event)
 
     @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
     async def import_session(event):
-        if not event.is_reply:
-            await event.reply("❌ Please **reply** to the exported JSON file with `/sessionimport` to import your settings.")
-            return
-
-        replied_message = await event.get_reply_message()
-        
-        if not replied_message or not replied_message.file or replied_message.file.ext != '.json':
-            await event.reply("❌ The replied message must be the exported JSON configuration file.")
-            return
-            
-        user_id_str = str(event.sender_id)
-
-        try:
-            file_bytes = await replied_message.download_media(bytes)
-            file_content = file_bytes.decode('utf-8')
-            import_data = json.loads(file_content)
-
-            new_name = import_data.get('player_name')
-            new_chat_id = import_data.get('chat_id')
-            
-            if not new_name or new_chat_id is None:
-                 await event.reply("❌ The JSON file is corrupted or missing `player_name` or `chat_id`.")
-                 return
-
-            config = get_user_config(user_id_str)
-            config['player_name'] = new_name
-            
-            try:
-                config['chat_id'] = int(new_chat_id)
-            except ValueError:
-                await event.reply("❌ Chat ID inside the file is invalid. Cannot import.")
-                return
-
-            save_configs(force=True) # FORCED SAVE
-            
-            reply = f"🎉 **Session Configuration Imported!**\n"
-            reply += f"Player Name set to: `{new_name}`\n"
-            reply += f"Target Chat ID set to: `{config['chat_id']}`\n\n"
-            reply += "Please now run `/start_login` to create your active Telegram session."
-            
-            await event.reply(reply)
-            
-        except Exception as e:
-            print(f"Error during session import: {e}")
-            await event.reply(f"❌ An error occurred during import: {e}")
+        await import_full_session(event)
 
     # ... (start_login remains the same) ...
     @bot_client.on(events.NewMessage(pattern='/start_login'))
@@ -709,7 +767,6 @@ async def main():
                     save_configs(force=True) # CRITICAL: FORCED SAVE immediately after successful login
                     
                     await context['client'].disconnect()
-                    # REDUCED DELAY: Wait 2 seconds for resource lock release
                     await asyncio.sleep(2) 
                     
                     permanent_client = await manager.init_user_client(user_id_str, config)
@@ -882,10 +939,148 @@ async def main():
         await event.edit(report, buttons=buttons)
         await event.answer("Loot statistics have been reset to zero.")
 
-    print("Client started. Use the commands in a private chat with the bot to begin.")
-    
-    await bot_client.run_until_disconnected()
+# ── NEW/UPDATED COMMANDS ─────────────────────────────────────────────
+
+@bot_client.on(events.NewMessage(pattern='/log'))
+async def cmd_log(event):
+    logs = get_recent_logs(MAX_LOG_LINES * 2)  # get more lines so we can filter
+    if len(logs) > 4000:
+        logs = logs[-4000:]
+
+    # Main message with buttons
+    message = f"**Last {MAX_LOG_LINES} log lines** (showing recent ones):\n\n```\n{logs}\n```"
+
+    buttons = [
+        [
+            Button.inline("Refresh 🌀", data=b"log_refresh"),
+            Button.inline("Errors 📜", data=b"log_errors"),
+        ],
+        [
+            Button.inline("Restart log 🪵", data=b"log_restart"),
+            Button.inline("Download ⬇️", data=b"log_download"),
+        ],
+        [
+            Button.inline("Delete 🗑️", data=b"log_delete_confirm"),
+        ]
+    ]
+
+    await event.reply(message, buttons=buttons)
 
 
-if __name__ == '__main__':
-    asyncio.run(main())
+# ── LOG BUTTON HANDLERS ─────────────────────────────────────────────
+
+@bot_client.on(events.CallbackQuery(data=b"log_refresh"))
+async def log_refresh_handler(event):
+    logs = get_recent_logs(MAX_LOG_LINES * 2)
+    if len(logs) > 4000:
+        logs = logs[-4000:]
+
+    message = f"**Last {MAX_LOG_LINES} log lines** (refreshed):\n\n```\n{logs}\n```"
+
+    buttons = event.message.buttons  # keep same buttons
+    await event.edit(message, buttons=buttons)
+    await event.answer("Logs refreshed")
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_errors"))
+async def log_errors_handler(event):
+    full_logs = get_recent_logs(100)  # more lines for filtering
+    error_lines = [line for line in full_logs.splitlines() 
+                   if any(level in line.upper() for level in ['ERROR', 'WARNING', 'CRITICAL', 'EXCEPTION'])]
+
+    if not error_lines:
+        display = "(No recent errors/warnings found in last 100 lines)"
+    else:
+        display = "\n".join(error_lines[-30:])  # show last 30 relevant lines max
+        if len(error_lines) > 30:
+            display = f"... (showing last 30 of {len(error_lines)} errors/warnings)\n\n{display}"
+
+    message = f"**Recent Errors & Warnings 📜**\n\n```\n{display}\n```"
+
+    buttons = event.message.buttons
+    await event.edit(message, buttons=buttons)
+    await event.answer("Showing error/warning lines")
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_restart"))
+async def log_restart_handler(event):
+    try:
+        # Clear the log file
+        open(LOG_FILE, 'w').close()
+        await event.answer("Log file cleared successfully")
+        
+        message = "**Log file has been cleared**\nNo entries yet."
+        buttons = event.message.buttons
+        await event.edit(message, buttons=buttons)
+    except Exception as ex:
+        await event.answer(f"Failed to clear log: {str(ex)}", alert=True)
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_download"))
+async def log_download_handler(event):
+    if not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) == 0:
+        await event.answer("Log file is empty or doesn't exist", alert=True)
+        return
+
+    try:
+        await event.client.send_file(
+            event.chat_id,
+            LOG_FILE,
+            caption="📄 Full bot.log file",
+            force_document=True
+        )
+        await event.answer("Log file sent as document")
+    except Exception as ex:
+        await event.answer(f"Failed to send log: {str(ex)}", alert=True)
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_delete_confirm"))
+async def log_delete_confirm_handler(event):
+    await event.edit(
+        "**Are you sure you want to DELETE the log file?**\nThis action cannot be undone.",
+        buttons=[
+            [Button.inline("❌ Cancel", data=b"log_delete_cancel")],
+            [Button.inline("🗑️ Yes, Delete", data=b"log_delete_execute")]
+        ]
+    )
+    await event.answer("Confirmation required")
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_delete_cancel"))
+async def log_delete_cancel_handler(event):
+    logs = get_recent_logs(MAX_LOG_LINES * 2)
+    if len(logs) > 4000:
+        logs = logs[-4000:]
+
+    message = f"**Last {MAX_LOG_LINES} log lines** (operation cancelled):\n\n```\n{logs}\n```"
+    buttons = [
+        [Button.inline("Refresh 🌀", data=b"log_refresh"), Button.inline("Errors 📜", data=b"log_errors")],
+        [Button.inline("Restart log 🪵", data=b"log_restart"), Button.inline("Download ⬇️", data=b"log_download")],
+        [Button.inline("Delete 🗑️", data=b"log_delete_confirm")],
+    ]
+    await event.edit(message, buttons=buttons)
+    await event.answer("Delete cancelled")
+
+
+@bot_client.on(events.CallbackQuery(data=b"log_delete_execute"))
+async def log_delete_execute_handler(event):
+    try:
+        if os.path.exists(LOG_FILE):
+            os.remove(LOG_FILE)
+            await event.answer("Log file deleted successfully")
+        else:
+            await event.answer("Log file didn't exist", alert=True)
+
+        message = "**Log file has been deleted**\nNew log will be created on next entry."
+        buttons = [
+            [Button.inline("Refresh 🌀", data=b"log_refresh")],
+        ]
+        await event.edit(message, buttons=buttons)
+    except Exception as ex:
+        await event.answer(f"Failed to delete log: {str(ex)}", alert=True)
+
+
+# Keep this at the end
+logger.info("Client started. Use the commands in a private chat with the bot to begin.")
+
+await bot_client.run_until_disconnected()
