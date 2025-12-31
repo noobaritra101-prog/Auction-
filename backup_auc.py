@@ -1,4 +1,4 @@
-From telethon import TelegramClient, events, Button
+from telethon import TelegramClient, events, Button
 import asyncio
 import re
 import os
