@@ -1082,5 +1082,9 @@ async def log_delete_execute_handler(event):
 
 # Keep this at the end
 logger.info("Client started. Use the commands in a private chat with the bot to begin.")
+    
+    await bot_client.run_until_disconnected()   # ← this is correct here
 
-await bot_client.run_until_disconnected()
+
+if __name__ == '__main__':
+    asyncio.run(main())   # ← this is the correct way to start
