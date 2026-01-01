@@ -6,9 +6,7 @@ import shelve
 import json
 from io import BytesIO 
 import datetime 
-import time
-import zipfile
-import shutil
+import time # Import for tracking time since last save
 
 # ==========================================================
 # ===== CONFIG - MUST BE EDITED BEFORE RUNNING! =====
@@ -27,33 +25,50 @@ USER_CONFIGS = {}
 CONFIG_FILE = os.path.join(SESSION_DIR, 'configs.db')
 USER_STATS = {}
 STATS_FILE = os.path.join(SESSION_DIR, 'stats.db')
-
-# NEW: In-Memory Logs Storage (Stores last 15 logs per user)
-USER_LOGS = {} 
+LOG_FILE = 'bot_logs.txt'
 
 # NEW: Throttling constants
 SAVE_INTERVAL_SECONDS = 30  # Save stats every 30 seconds max
 last_save_time = 0
 
+# ========================================
+# ===== LOGGING SYSTEM (NEW) =====
+# ========================================
+
+class DualLogger:
+    """Redirects print statements to both console and a file."""
+    def __init__(self, filepath):
+        self.terminal = sys.stdout
+        self.filepath = filepath
+        self.log_file = open(filepath, "a", encoding="utf-8")
+
+    def write(self, message):
+        self.terminal.write(message)
+        try:
+            self.log_file.write(message)
+            self.log_file.flush() 
+        except Exception:
+            pass
+
+    def flush(self):
+        self.terminal.flush()
+        self.log_file.flush()
+
+    def clear(self):
+        """Clears the log file content"""
+        self.log_file.close()
+        self.log_file = open(self.filepath, "w", encoding="utf-8")
+        self.log_file.close()
+        self.log_file = open(self.filepath, "a", encoding="utf-8")
+
+# Initialize Logger (Redirects all print() calls)
+if not isinstance(sys.stdout, DualLogger):
+    sys.stdout = DualLogger(LOG_FILE)
+
 # ==========================================================
 # ===== Persistence and Utility Functions (Optimized) =====
 # ==========================================================
 
-def log_action(user_id, message):
-    """Logs action to console and appends to user's in-memory log list."""
-    user_id_str = str(user_id)
-    timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-    formatted_msg = f"[{timestamp}] {message}"
-    
-    # Print to Console
-    print(f"[{user_id_str}] {formatted_msg}")
-    
-    # Save to Memory (Max 15)
-    if user_id_str not in USER_LOGS:
-        USER_LOGS[user_id_str] = deque(maxlen=15)
-    
-    USER_LOGS[user_id_str].append(formatted_msg)
-    
 def load_configs():
     """Loads user configurations and stats from persistent files."""
     global USER_CONFIGS, USER_STATS
@@ -124,6 +139,42 @@ def is_fully_configured(config):
             config.get('session_path') and 
             os.path.exists(config.get('session_path', '')))
 
+# --- Log Helper Functions ---
+
+def get_log_tail(lines=20, filter_term=None):
+    """Reads the last N lines from the log file, optionally filtering."""
+    if not os.path.exists(LOG_FILE):
+        return "⚠️ No log file found."
+
+    try:
+        with open(LOG_FILE, 'r', encoding='utf-8') as f:
+            if filter_term:
+                all_lines = f.readlines()
+                filtered = [line for line in all_lines if filter_term.lower() in line.lower()]
+                last_lines = filtered[-lines:]
+            else:
+                last_lines = deque(f, maxlen=lines)
+        
+        if not last_lines:
+            return "📭 Log file is empty or no matches found."
+
+        return "".join(last_lines)
+    except Exception as e:
+        return f"Error reading logs: {e}"
+
+def build_log_keyboard(is_error_view=False):
+    """Creates the button layout for logs."""
+    buttons = [
+        [
+            Button.inline("Refresh 🌀", data=b'log_refresh'),
+            Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
+                          data=b'log_filter_error' if not is_error_view else b'log_refresh')
+        ],
+        [Button.inline("⬇️ Download Log", data=b'log_download')],
+        [Button.inline("Clear Log 🗑️", data=b'log_clear_confirm')]
+    ]
+    return buttons
+    
 # ==========================================================
 # ===== CORE BOT LOGIC (Handles Game State per User) =====
 # ==========================================================
@@ -468,152 +519,7 @@ async def main():
 
     # Configuration commands must use save_configs(force=True) to ensure
     # immediate disk persistence for configuration changes.
-    
-    @bot_client.on(events.NewMessage(pattern='/sessionexport'))
-    async def export_session(event):
-        user_id_str = str(event.sender_id)
-        config = get_user_config(user_id_str)
-        session_path = config.get('session_path')
 
-        if (
-        not config.get('player_name') or
-        not session_path or
-        not os.path.exists(session_path)
-    ):
-        await event.reply(
-            "❌ Cannot export.\n"
-            "You need an active session.\n"
-            "Run `/start_login` first."
-        )
-        return
-
-    # Create ZIP in memory
-    zip_buffer = BytesIO()
-
-    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-        # 1️⃣ Config JSON
-        export_data = {
-            "player_name": config.get("player_name"),
-            "chat_id": config.get("chat_id"),
-            "boss_raid_only": config.get("boss_raid_only", False)
-        }
-
-        zip_file.writestr(
-            "config.json",
-            json.dumps(export_data, indent=4)
-        )
-
-        # 2️⃣ Session file
-        zip_file.write(
-            session_path,
-            arcname=f"{user_id_str}.session"
-        )
-
-    zip_buffer.seek(0)
-    zip_buffer.name = f"backup_{config['player_name']}_{user_id_str}.zip"
-
-    await event.reply(
-        "📦 **Full Session Backup Created!**\n\n"
-        "This ZIP contains:\n"
-        "• Login session\n"
-        "• Configuration\n\n"
-        "⚠️ **Keep it secret!**\n"
-        "Reply to this file with `/sessionimport` to restore.",
-        file=zip_buffer
-    )
-    
-    @bot_client.on(events.NewMessage(pattern='/sessionimport'))
-        async def import_session(event):
-    if not event.is_reply:
-            await event.reply(
-            "❌ Please **reply** to your backup ZIP file "
-            "with `/sessionimport`."
-        )
-        return
-
-    replied_message = await event.get_reply_message()
-
-    if (
-        not replied_message.file or
-        not replied_message.file.name or
-        not replied_message.file.name.endswith(".zip")
-    ):
-        await event.reply(
-            "❌ The replied message must be a `.zip` backup file."
-        )
-        return
-
-    user_id_str = str(event.sender_id)
-    zip_path = await replied_message.download_media()
-
-    try:
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            # 1️⃣ Load config.json
-            if "config.json" not in zip_ref.namelist():
-                raise Exception("config.json missing from backup.")
-
-            with zip_ref.open("config.json") as f:
-                import_data = json.loads(f.read().decode())
-
-            # 2️⃣ Find .session file
-            session_filename = next(
-                (n for n in zip_ref.namelist() if n.endswith(".session")),
-                None
-            )
-
-            if not session_filename:
-                raise Exception("No .session file found in backup.")
-
-            target_session_path = os.path.join(
-                SESSION_DIR,
-                f"{user_id_str}.session"
-            )
-
-            # 3️⃣ Extract session file
-            with zip_ref.open(session_filename) as source, open(
-                target_session_path, "wb"
-            ) as target:
-                shutil.copyfileobj(source, target)
-
-            # 4️⃣ Update config
-            config = get_user_config(user_id_str)
-            config.update({
-                "player_name": import_data.get("player_name"),
-                "chat_id": import_data.get("chat_id"),
-                "boss_raid_only": import_data.get("boss_raid_only", False),
-                "session_path": target_session_path
-            })
-
-            save_configs(force=True)
-
-        await event.reply(
-            "🎉 **Import Successful!**\n"
-            "Session restored.\n"
-            "Attempting to connect..."
-        )
-
-        # 5️⃣ Auto-connect
-        client = await manager.init_user_client(user_id_str, config)
-
-        if client:
-            await event.reply(
-                "✅ **Connected!**\n"
-                "Your bot is ready.\n"
-                "Use `/start_venture_loop`."
-            )
-        else:
-            await event.reply(
-                "⚠️ Session restored but connection failed.\n"
-                "Try `/start_login`."
-            )
-
-    except Exception as e:
-        await event.reply(f"❌ **Import Failed:** `{e}`")
-
-    finally:
-        if zip_path and os.path.exists(zip_path):
-            os.remove(zip_path)
-    
     @bot_client.on(events.NewMessage(pattern='/set_name (.*)'))
     async def set_player_name(event):
         user_id_str = str(event.sender_id)
@@ -646,6 +552,77 @@ async def main():
         reply += "⚠️ **IMPORTANT:** This should be the Chat ID of the game bot itself (`7847266656`) or the group where you play."
         reply += "\n\nUse `/status` to check your configuration."
         await event.reply(reply)
+        
+    # ... (session export/import remain the same, just ensure import uses force=True) ...
+    @bot_client.on(events.NewMessage(pattern='/sessionexport'))
+    async def export_session(event):
+        user_id_str = str(event.sender_id)
+        config = get_user_config(user_id_str)
+
+        if not config['player_name'] and not config['chat_id']:
+            await event.reply("❌ Cannot export. Please set your Player Name and Target Chat ID first using `/set_name` and `/set_chat`.")
+            return
+
+        export_data = {
+            'player_name': config.get('player_name'),
+            'chat_id': config.get('chat_id')
+        }
+        
+        export_json = json.dumps(export_data, indent=4)
+        file_name = f'config_session_{user_id_str}.json'
+        
+        export_file = BytesIO(export_json.encode('utf-8'))
+        export_file.name = file_name
+        
+        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance to restore your game settings (Player Name and Chat ID). Remember to run `/start_login` afterwards.', file=export_file)
+
+    @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
+    async def import_session(event):
+        if not event.is_reply:
+            await event.reply("❌ Please **reply** to the exported JSON file with `/sessionimport` to import your settings.")
+            return
+
+        replied_message = await event.get_reply_message()
+        
+        if not replied_message or not replied_message.file or replied_message.file.ext != '.json':
+            await event.reply("❌ The replied message must be the exported JSON configuration file.")
+            return
+            
+        user_id_str = str(event.sender_id)
+
+        try:
+            file_bytes = await replied_message.download_media(bytes)
+            file_content = file_bytes.decode('utf-8')
+            import_data = json.loads(file_content)
+
+            new_name = import_data.get('player_name')
+            new_chat_id = import_data.get('chat_id')
+            
+            if not new_name or new_chat_id is None:
+                 await event.reply("❌ The JSON file is corrupted or missing `player_name` or `chat_id`.")
+                 return
+
+            config = get_user_config(user_id_str)
+            config['player_name'] = new_name
+            
+            try:
+                config['chat_id'] = int(new_chat_id)
+            except ValueError:
+                await event.reply("❌ Chat ID inside the file is invalid. Cannot import.")
+                return
+
+            save_configs(force=True) # FORCED SAVE
+            
+            reply = f"🎉 **Session Configuration Imported!**\n"
+            reply += f"Player Name set to: `{new_name}`\n"
+            reply += f"Target Chat ID set to: `{config['chat_id']}`\n\n"
+            reply += "Please now run `/start_login` to create your active Telegram session."
+            
+            await event.reply(reply)
+            
+        except Exception as e:
+            print(f"Error during session import: {e}")
+            await event.reply(f"❌ An error occurred during import: {e}")
 
     # ... (start_login remains the same) ...
     @bot_client.on(events.NewMessage(pattern='/start_login'))
@@ -975,6 +952,83 @@ async def main():
             
         await event.edit(report, buttons=buttons)
         await event.answer("Loot statistics have been reset to zero.")
+        
+        # ==========================================
+    # ===== LOGGING COMMANDS (NEW) =====
+    # ==========================================
+
+    @bot_client.on(events.NewMessage(pattern='/log'))
+    async def log_command(event):
+        if not is_owner(event): return 
+        
+        logs = get_log_tail(20)
+        message = f"**📜 System Logs (Last 20 lines):**\n\n```{logs}```"
+        
+        if len(message) > 4000: message = message[:4000] + "...(truncated)"
+        
+        await event.reply(message, buttons=build_log_keyboard())
+
+    @bot_client.on(events.CallbackQuery(data=b'log_refresh'))
+    async def log_refresh_callback(event):
+        logs = get_log_tail(20)
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        message = f"**📜 System Logs (Last 20 lines) - {timestamp}:**\n\n```{logs}```"
+        
+        if len(message) > 4000: message = message[:4000] + "..."
+        
+        await event.edit(message, buttons=build_log_keyboard(is_error_view=False))
+
+    @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
+    async def log_error_callback(event):
+        logs = get_log_tail(20, filter_term="error")
+        if not logs or len(logs) < 5:
+            logs = get_log_tail(20, filter_term="traceback")
+            
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n```{logs}```"
+        
+        if len(message) > 4000: message = message[:4000] + "..."
+        
+        await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
+
+    @bot_client.on(events.CallbackQuery(data=b'log_download'))
+    async def log_download_callback(event):
+        if not os.path.exists(LOG_FILE):
+            await event.answer("Log file does not exist!", alert=True)
+            return
+            
+        await event.answer("Uploading log file...")
+        await event.client.send_file(
+            event.chat_id, 
+            LOG_FILE, 
+            caption=f"🗂 **Full System Log**\n📅 {datetime.datetime.now()}",
+            reply_to=event.message_id
+        )
+
+    @bot_client.on(events.CallbackQuery(data=b'log_clear_confirm'))
+    async def log_clear_confirm(event):
+        await event.edit(
+            "⚠️ **Are you sure you want to delete the log file?**\nThis cannot be undone.",
+            buttons=[
+                [Button.inline("❌ Cancel", data=b'log_refresh')],
+                [Button.inline("✅ Yes, Delete", data=b'log_clear_execute')]
+            ]
+        )
+
+    @bot_client.on(events.CallbackQuery(data=b'log_clear_execute'))
+    async def log_clear_execute(event):
+        try:
+            if isinstance(sys.stdout, DualLogger):
+                sys.stdout.clear()
+            else:
+                open(LOG_FILE, 'w').close()
+            
+            await event.edit(
+                "**🗑️ Logs have been cleared.**\nStarting fresh...",
+                buttons=build_log_keyboard()
+            )
+        except Exception as e:
+            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
 
     print("Client started. Use the commands in a private chat with the bot to begin.")
     
