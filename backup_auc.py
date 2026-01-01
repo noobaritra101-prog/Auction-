@@ -878,7 +878,7 @@ async def main():
         if not is_owner(event): return 
         
         logs = get_log_tail(20)
-        message = f"**📜 System Logs (Last 20 lines):**\n\n`{logs}`"
+        message = f"**📜 System Logs (Last 20 lines):**\n\n```{logs}```"
         
         if len(message) > 4000: message = message[:4000] + "...(truncated)"
         
