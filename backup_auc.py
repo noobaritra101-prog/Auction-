@@ -787,12 +787,12 @@ async def main():
             venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
             boss_raid_only = config.get('boss_raid_only', False)
 
-            report += f"\n━━━━━ User ID: `{user_id}` ━━━━━\n"
+            report += f"\n```━━━━━ User ID: `{user_id}` ━━━━━\n"
             report += f"**Name:** `{config['player_name'] or 'N/A'}`\n"
             report += f"**Chat ID:** `{config['chat_id'] or 'N/A'}`\n"
             report += f"**Login Status:** {'✅ Logged In' if session_active else '❌ Logged Out'}\n"
             report += f"**Venture Loop:** {'🏃 Running' if venture_active else '🛑 Stopped'}\n"
-            report += f"**Boss Mode:** {'⚔️ ON' if boss_raid_only else '😴 OFF'}\n"
+            report += f"**Boss Mode:** {'⚔️ ON' if boss_raid_only else '😴 OFF'}```\n"
             
         await event.reply(report)
 
@@ -803,14 +803,14 @@ async def main():
         config = get_user_config(user_id_str)
         name = config['player_name'] or "Player"
         
-        report = f"💰 {name}'s Accumulated Loot\n"
+        report = f"```💰 {name}'s Accumulated Loot\n"
         report += "━━━━━━━━━━━━━━━━ \n"
         report += f"**Player Name:** `{name}`\n"
         report += f"**Victories:** `{stats['victories']}`\n"
         report += f"**Defeats:** `{stats['defeats']}`\n"
         report += f"**Total Coins:** `{stats['coins']}`\n"
         report += f"**Total Gems:** `{stats['gems']}`\n"
-        report += "━━━━━━━━━━━━━━━━ \n"
+        report += "━━━━━━━━━━━━━━━━ ```\n"
         
         last_updated = stats['last_updated']
         if last_updated:
@@ -888,7 +888,7 @@ async def main():
     async def log_refresh_callback(event):
         logs = get_log_tail(20)
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        message = f"**📜 System Logs (Last 20 lines) - {timestamp}:**\n\n`{logs}`"
+        message = f"**📜 System Logs (Last 20 lines) - {timestamp}:**\n\n```{logs}```"
         
         if len(message) > 4000: message = message[:4000] + "..."
         
@@ -901,7 +901,7 @@ async def main():
             logs = get_log_tail(20, filter_term="traceback")
             
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n`{logs}`"
+        message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n```{logs}```"
         
         if len(message) > 4000: message = message[:4000] + "..."
         
