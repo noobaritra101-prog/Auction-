@@ -6,12 +6,13 @@ import shelve
 import json
 from io import BytesIO 
 import datetime 
-import time # Import for tracking time since last save
+import time
+import sys
+from collections import deque
 
 # ==========================================================
-# ===== CONFIG - MUST BE EDITED BEFORE RUNNING! =====
+# ===== CONFIGURATION =====
 # ==========================================================
-# ... (Configuration remains the same) ...
 API_ID = 1747534
 API_HASH = '5a2684512006853f2e48aca9652d83ea'
 BOT_TOKEN = '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y'
@@ -27,13 +28,13 @@ USER_STATS = {}
 STATS_FILE = os.path.join(SESSION_DIR, 'stats.db')
 LOG_FILE = 'bot_logs.txt'
 
-# NEW: Throttling constants
-SAVE_INTERVAL_SECONDS = 30  # Save stats every 30 seconds max
+# Throttling constants
+SAVE_INTERVAL_SECONDS = 30 
 last_save_time = 0
 
-# ========================================
+# ==========================================================
 # ===== LOGGING SYSTEM (NEW) =====
-# ========================================
+# ==========================================================
 
 class DualLogger:
     """Redirects print statements to both console and a file."""
@@ -66,11 +67,10 @@ if not isinstance(sys.stdout, DualLogger):
     sys.stdout = DualLogger(LOG_FILE)
 
 # ==========================================================
-# ===== Persistence and Utility Functions (Optimized) =====
+# ===== UTILITY FUNCTIONS =====
 # ==========================================================
 
 def load_configs():
-    """Loads user configurations and stats from persistent files."""
     global USER_CONFIGS, USER_STATS
     try:
         with shelve.open(CONFIG_FILE) as db:
@@ -83,17 +83,10 @@ def load_configs():
         print(f"Warning: Could not load configurations/stats: {e}")
 
 def save_configs(force=False):
-    """
-    Saves current user configurations and stats to persistent files.
-    Only saves if 'force' is True or if the time interval has passed.
-    """
     global last_save_time
-    
     current_time = time.time()
     if not force and (current_time - last_save_time) < SAVE_INTERVAL_SECONDS:
-        # Skip saving if throttling is active and not forced
         return 
-        
     try:
         with shelve.open(CONFIG_FILE) as db:
             db.clear()
@@ -101,14 +94,11 @@ def save_configs(force=False):
         with shelve.open(STATS_FILE) as db:
             db.clear()
             db.update(USER_STATS)
-        
-        last_save_time = current_time # Update save time only on successful save
-        # print("Configs and stats saved to disk.")
+        last_save_time = current_time 
     except Exception as e:
         print(f"Error saving configurations/stats: {e}")
 
 def get_user_config(user_id):
-    """Retrieves config, or initializes a new entry if none exists."""
     user_id_str = str(user_id)
     if user_id_str not in USER_CONFIGS:
         USER_CONFIGS[user_id_str] = {
@@ -120,7 +110,6 @@ def get_user_config(user_id):
     return USER_CONFIGS[user_id_str]
 
 def get_user_stats(user_id):
-    """Retrieves stats, or initializes a new entry."""
     user_id_str = str(user_id)
     if user_id_str not in USER_STATS:
         USER_STATS[user_id_str] = {
@@ -133,7 +122,6 @@ def get_user_stats(user_id):
     return USER_STATS[user_id_str]
 
 def is_fully_configured(config):
-    """Checks if a user has all required settings and a session."""
     return (config.get('player_name') and 
             config.get('chat_id') and 
             config.get('session_path') and 
@@ -174,13 +162,12 @@ def build_log_keyboard(is_error_view=False):
         [Button.inline("Clear Log 🗑️", data=b'log_clear_confirm')]
     ]
     return buttons
-    
+
 # ==========================================================
-# ===== CORE BOT LOGIC (Handles Game State per User) =====
+# ===== CORE BOT LOGIC =====
 # ==========================================================
 
 class UserSessionManager:
-    # ... (Manager __init__ remains the same) ...
     def __init__(self, main_client):
         self.main_client = main_client
         self.active_clients = {} 
@@ -189,7 +176,6 @@ class UserSessionManager:
         self.RESULT_PATTERN = re.compile(r'✧ Result\s*:\s*(Victory|Defeat)', re.IGNORECASE)
 
     async def init_user_client(self, user_id, config):
-        # ... (Slight delay reduction for client connection) ...
         user_id_str = str(user_id)
         session_path = config['session_path']
 
@@ -212,7 +198,6 @@ class UserSessionManager:
                 await user_client.connect() 
                 
                 if user_client.is_connected():
-                    # REDUCED DELAY: Wait 2 seconds for stability
                     await asyncio.sleep(2) 
                     if user_client.is_connected():
                         self.register_game_handlers(user_client, user_id_str)
@@ -230,7 +215,6 @@ class UserSessionManager:
                     await user_client.disconnect()
                 except:
                     pass
-                # REDUCED DELAY: Wait 2 seconds before retrying
                 await asyncio.sleep(2) 
                 
             except Exception as e:
@@ -238,26 +222,19 @@ class UserSessionManager:
                 await asyncio.sleep(2)
         
         return None
-        
-    # ... (register_game_handlers and start/stop_venture_loop remain the same) ...
-    def register_game_handlers(self, user_client, user_id_str):
-        """Registers the game bot message handlers for a specific user client."""
 
+    def register_game_handlers(self, user_client, user_id_str):
         player_name = get_user_config(user_id_str)['player_name']
         
         async def handle_game_message(event):
             await self._game_router(event, user_id_str, player_name)
 
         chat_id = get_user_config(user_id_str)['chat_id']
-        
         user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
         user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
-        
         print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
 
-
     async def start_venture_loop(self, user_id):
-        """Starts the automation loop for a given user."""
         user_id_str = str(user_id)
         client_data = self.active_clients.get(user_id_str)
         if not client_data or not client_data['client'].is_connected():
@@ -275,7 +252,6 @@ class UserSessionManager:
         return False, "Venture automation is already active."
 
     def stop_venture_loop(self, user_id):
-        """Stops the automation loop for a given user."""
         user_id_str = str(user_id)
         client_data = self.active_clients.get(user_id_str)
         if client_data and client_data['venture_active']:
@@ -285,11 +261,9 @@ class UserSessionManager:
         return False, "Venture automation is already inactive."
         
     def is_boss_encounter(self, text):
-        """Checks if the encounter message indicates a boss monster."""
         return "Boss monster" in text or "Passive:" in text
 
     async def _parse_battle_report(self, user_id_str, text):
-        """Parses the battle report and updates user stats."""
         stats = get_user_stats(user_id_str)
         
         result_match = self.RESULT_PATTERN.search(text)
@@ -322,19 +296,13 @@ class UserSessionManager:
         if coins > 0 or gems > 0 or result:
             stats['coins'] += coins
             stats['gems'] += gems
-            
             stats['last_updated'] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            # OPTIMIZATION: Use throttled save instead of saving on every battle report.
             save_configs() 
-            
             print(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result.capitalize() if result else 'N/A'}")
         else:
              print(f"[{get_user_config(user_id_str)['player_name']}] WARNING: Could not find parsable Coins/Gems or Result in battle report.")
 
-
     async def _game_router(self, event, user_id_str, player_name):
-        # ... (game_router remains mostly the same, with delay reductions) ...
-        
         client_data = self.active_clients.get(user_id_str)
         if not client_data or not client_data['venture_active']:
             return
@@ -363,7 +331,6 @@ class UserSessionManager:
             print(f"[{player_name}] EVENT: Christmas gift found. Sending /venture silently.")
             await asyncio.sleep(1)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
-            
             return
         
         if "timeover, battle terminated" in lower_text:
@@ -372,15 +339,12 @@ class UserSessionManager:
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
 
         # --- Action Logic ---
-        
         if "encountered!" in lower_text:
-            
             is_boss = self.is_boss_encounter(text)
             
             if boss_raid_only:
                 if not is_boss:
                     print(f"[{player_name}] ACTION: Encountered Normal Monster. **SKIPPING**.")
-                    # REDUCED DELAY: Wait 1 second before sending new venture
                     await asyncio.sleep(1) 
                     await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND) 
                     return
@@ -389,13 +353,11 @@ class UserSessionManager:
             else:
                 print(f"[{player_name}] ACTION: Encountered Monster. Clicking '⚔️ Fight'.")
 
-            # Common logic for clicking 'Fight' (if not skipped)
             try:
                 if event.buttons:
                     fight_button = next((b for row in event.buttons for b in row if b.text == '⚔️ Fight'), None)
                     if fight_button:
                         await event.click(text="⚔️ Fight")
-                        # REDUCED DELAY: Wait 2 seconds after a click
                         await asyncio.sleep(2) 
                         print(f"[{player_name}] Successfully clicked 'Fight'.")
                     else:
@@ -413,17 +375,12 @@ class UserSessionManager:
         elif "result" in lower_text:
             print(f"[{player_name}] ACTION: 'Result' detected. Parsing report and sending {VENTURE_COMMAND}.")
             await self._parse_battle_report(user_id_str, text)
-            
-            # REDUCED DELAY: Wait 2 seconds before sending new venture
             await asyncio.sleep(2)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
         
         print(f"[{player_name}] ====================================\n")
 
-
     async def _handle_battle_turn(self, event, text, buttons, player_name):
-        # ... (battle handler remains mostly the same, with delay reduction) ...
-        
         turn_pattern = rf"🌀 Turn: {re.escape(player_name)} \((.*?)\)"
         turn_match = re.search(turn_pattern, text)
         
@@ -442,7 +399,6 @@ class UserSessionManager:
         ult_cd = int(status_match.group(2))
         print(f"[{player_name}] ACTION: My turn with {character_name}. (Skill CD: {skill_cd}, Ult CD: {ult_cd})")
 
-
         buttons_flat = [b for row in buttons.rows for b in row.buttons]
         
         btn_ultimate = next((b for b in buttons_flat if 'Ultimate' in b.text), None)
@@ -451,7 +407,6 @@ class UserSessionManager:
         
         has_action_buttons = btn_ultimate or btn_skill or btn_basic
         
-        # REDUCED DELAY: Wait 2 seconds before clicking
         await asyncio.sleep(2) 
         
         try:
@@ -488,17 +443,14 @@ class UserSessionManager:
         except Exception as e:
             print(f"[{player_name}] FATAL ERROR clicking battle button: {e}. Check button format.")
 
-
 # ==========================================================
-# ===== MAIN BOT HANDLERS (The Console Interface) (Updated Save Calls) =====
+# ===== MAIN BOT HANDLERS =====
 # ==========================================================
 
 async def main():
-    # ... (Initialization remains the same) ...
     if BOT_TOKEN == '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y':
         print("\n\n" + "="*50)
-        print("WARNING: Using the default placeholder BOT_TOKEN.")
-        print("This token must be replaced with your actual BotFather token to run in bot mode.")
+        print("Starting Bot with Token...")
         print("="*50 + "\n")
 
     load_configs()
@@ -517,8 +469,7 @@ async def main():
     def is_owner(event):
         return event.sender_id == OWNER_ID
 
-    # Configuration commands must use save_configs(force=True) to ensure
-    # immediate disk persistence for configuration changes.
+    # --- Config Commands ---
 
     @bot_client.on(events.NewMessage(pattern='/set_name (.*)'))
     async def set_player_name(event):
@@ -527,7 +478,7 @@ async def main():
         player_name = event.pattern_match.group(1).strip()
         
         config['player_name'] = player_name
-        save_configs(force=True) # FORCED SAVE
+        save_configs(force=True)
         
         reply = f"✅ **Player Name Set:** `{player_name}`. "
         reply += "\n\n**IMPORTANT:** This name must exactly match your name in the game bot."
@@ -546,14 +497,13 @@ async def main():
             return
         
         config['chat_id'] = chat_id
-        save_configs(force=True) # FORCED SAVE
+        save_configs(force=True)
         
         reply = f"✅ **Target Chat ID Set:** `{chat_id}`.\n"
         reply += "⚠️ **IMPORTANT:** This should be the Chat ID of the game bot itself (`7847266656`) or the group where you play."
         reply += "\n\nUse `/status` to check your configuration."
         await event.reply(reply)
-        
-    # ... (session export/import remain the same, just ensure import uses force=True) ...
+
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
         user_id_str = str(event.sender_id)
@@ -574,7 +524,7 @@ async def main():
         export_file = BytesIO(export_json.encode('utf-8'))
         export_file.name = file_name
         
-        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance to restore your game settings (Player Name and Chat ID). Remember to run `/start_login` afterwards.', file=export_file)
+        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance.', file=export_file)
 
     @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
     async def import_session(event):
@@ -604,14 +554,13 @@ async def main():
 
             config = get_user_config(user_id_str)
             config['player_name'] = new_name
-            
             try:
                 config['chat_id'] = int(new_chat_id)
             except ValueError:
                 await event.reply("❌ Chat ID inside the file is invalid. Cannot import.")
                 return
 
-            save_configs(force=True) # FORCED SAVE
+            save_configs(force=True)
             
             reply = f"🎉 **Session Configuration Imported!**\n"
             reply += f"Player Name set to: `{new_name}`\n"
@@ -624,7 +573,6 @@ async def main():
             print(f"Error during session import: {e}")
             await event.reply(f"❌ An error occurred during import: {e}")
 
-    # ... (start_login remains the same) ...
     @bot_client.on(events.NewMessage(pattern='/start_login'))
     async def start_login(event):
         user_id_str = str(event.sender_id)
@@ -652,7 +600,6 @@ async def main():
         USER_STATES[user_id_str] = {'state': 'waiting_phone'}
         await event.reply("⚠️ **New Login:** Please provide your **phone number** (e.g., `+14445556666`).")
 
-    # ... (status and delete_session remain the same, ensure delete_session uses force=True) ...
     @bot_client.on(events.NewMessage(pattern='/status'))
     async def check_status(event):
         user_id_str = str(event.sender_id)
@@ -684,7 +631,6 @@ async def main():
     async def delete_session(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         session_path = config.get('session_path')
         
         if user_id_str in manager.active_clients:
@@ -697,12 +643,11 @@ async def main():
         if session_path and os.path.exists(session_path):
             os.remove(session_path)
             config['session_path'] = None
-            save_configs(force=True) # FORCED SAVE
+            save_configs(force=True)
             await event.reply("🗑️ **Session Deleted.** Your account is now logged out. Use `/start_login` to log in again.")
         else:
             await event.reply("No active session file found to delete.")
 
-    # ... (Boss raid mode toggle remains the same, but uses force=True) ...
     @bot_client.on(events.NewMessage(pattern='/boss_mode'))
     async def boss_mode_command(event):
         user_id_str = str(event.sender_id)
@@ -714,7 +659,7 @@ async def main():
         
         await event.reply(
             f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
-            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses (containing 'Boss monster' or 'Passive:' in the encounter message). All normal encounters will be skipped, and the bot will immediately `/venture` again.",
+            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses. All normal encounters will be skipped.",
             buttons=[
                 Button.inline(f"Toggle to {'OFF' if is_on else 'ON'}", data=data_payload)
             ]
@@ -727,20 +672,21 @@ async def main():
         
         new_state = not config.get('boss_raid_only', False)
         config['boss_raid_only'] = new_state
-        save_configs(force=True) # FORCED SAVE
+        save_configs(force=True) 
         
         status_emoji = '✅ ON' if new_state else '❌ OFF'
         
         await event.edit(
             f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
-            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses (containing 'Boss monster' or 'Passive:' in the encounter message). All normal encounters will be skipped, and the bot will immediately `/venture` again.",
+            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses.",
             buttons=[
                 Button.inline(f"Toggle to {'OFF' if new_state else 'ON'}", data=b'toggle_boss_raid')
             ]
         )
         await event.answer(f"Boss Raid Mode set to {status_emoji}")
     
-    # ... (login_input_handler remains the same, but the successful sign-in uses force=True) ...
+    # --- Login Handler ---
+
     @bot_client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and e.raw_text[0] != '/'))
     async def login_input_handler(event):
         user_id_str = str(event.sender_id)
@@ -775,12 +721,10 @@ async def main():
                     await context['client'].sign_in(context['phone'], clean_input, phone_code_hash=context['code_hash'])
                     
                     config = get_user_config(user_id_str)
-                    
                     config['session_path'] = context['client'].session.filename
-                    save_configs(force=True) # CRITICAL: FORCED SAVE immediately after successful login
+                    save_configs(force=True) 
                     
                     await context['client'].disconnect()
-                    # REDUCED DELAY: Wait 2 seconds for resource lock release
                     await asyncio.sleep(2) 
                     
                     permanent_client = await manager.init_user_client(user_id_str, config)
@@ -801,7 +745,8 @@ async def main():
             await event.reply(f"An unexpected error occurred during login: {e}\nPlease try restarting the login with `/start_login`.")
             USER_STATES.pop(user_id_str, None) 
             
-    # ... (Venture loop control commands remain the same) ...
+    # --- Loop Control ---
+
     @bot_client.on(events.NewMessage(pattern='/start_venture_loop'))
     async def start_loop_command(event):
         user_id_str = str(event.sender_id)
@@ -827,7 +772,6 @@ async def main():
         stopped, message = manager.stop_venture_loop(user_id_str)
         await event.reply(message)
     
-    # ... (Owner commands remain the same) ...
     @bot_client.on(events.NewMessage(pattern='/status_of_all', func=is_owner))
     async def status_of_all_command(event):
         if not USER_CONFIGS:
@@ -852,21 +796,21 @@ async def main():
             
         await event.reply(report)
 
-    # ... (User loots command and reset handlers remain the same, reset uses force=True) ...
+    # --- Loot Handlers ---
+
     async def get_loots_report_buttons(user_id_str):
         stats = get_user_stats(user_id_str)
         config = get_user_config(user_id_str)
-        
         name = config['player_name'] or "Player"
         
         report = f"💰 {name}'s Accumulated Loot\n"
-        report += "━━━━━━━━━━━━━━━━ \n"
+        report += "━━━━━━━━━━━━━━━━\n"
         report += f"**Player Name:** `{name}`\n"
         report += f"**Victories:** `{stats['victories']}`\n"
         report += f"**Defeats:** `{stats['defeats']}`\n"
         report += f"**Total Coins:** `{stats['coins']}`\n"
         report += f"**Total Gems:** `{stats['gems']}`\n"
-        report += "━━━━━━━━━━━━━━━━ \n"
+        report += "━━━━━━━━━━━━━━━━\n"
         
         last_updated = stats['last_updated']
         if last_updated:
@@ -878,7 +822,6 @@ async def main():
             [Button.inline("🌀 Refresh", data=b'refresh_loots')],
             [Button.inline("🔃 Reset Loot", data=b'reset_loots_confirm')]
         ]
-        
         return report, buttons
 
     @bot_client.on(events.NewMessage(pattern='/loots'))
@@ -894,11 +837,10 @@ async def main():
         await event.edit(report, buttons=buttons)
         await event.answer("Loot report refreshed.")
 
-
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_confirm'))
     async def reset_loots_confirm_callback(event):
         await event.edit(
-            "⚠️ **Are you sure you want to reset ALL accumulated loot stats (Coins, Gems, Victories, Defeats)?** This action cannot be undone.",
+            "⚠️ **Are you sure you want to reset ALL accumulated loot stats?** This cannot be undone.",
             buttons=[
                 Button.inline("❌ Cancel", data=b'reset_loots_cancel'),
                 Button.inline("✅ Confirm Reset", data=b'reset_loots_execute')
@@ -910,50 +852,24 @@ async def main():
     async def reset_loots_cancel_callback(event):
         user_id_str = str(event.sender_id)
         report, buttons = await get_loots_report_buttons(user_id_str)
-
         await event.edit(report, buttons=buttons)
         await event.answer("Loot reset cancelled.")
-
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_execute'))
     async def reset_loots_execute_callback(event):
         user_id_str = str(event.sender_id)
         
         USER_STATS[user_id_str] = {
-            'coins': 0,
-            'gems': 0,
-            'victories': 0,
-            'defeats': 0,
+            'coins': 0, 'gems': 0, 'victories': 0, 'defeats': 0,
             'last_updated': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") 
         }
-        save_configs(force=True) # FORCED SAVE
+        save_configs(force=True) 
         
-        stats = get_user_stats(user_id_str)
-        config = get_user_config(user_id_str)
-        name = config['player_name'] or "Player"
-
-        reset_time = stats['last_updated']
-        
-        report = f"💰 {name}'s Accumulated Loot\n"
-        report += "━━━━━━━━━━━━━━━━ \n"
-        report += f"**Player Name:** `{name}`\n"
-        report += "**Victories:** `0`\n"
-        report += "**Defeats:** `0`\n"
-        report += "**Total Coins:** `0`\n"
-        report += "**Total Gems:** `0`\n"
-        report += "━━━━━━━━━━━━━━━━ \n"
-        report += f"**✅ Stats Reset!**\n"
-        report += f"Reset time: {reset_time}"
-            
-        buttons = [
-            [Button.inline("🌀 Refresh", data=b'refresh_loots')],
-            [Button.inline("🔃 Reset Loot", data=b'reset_loots_confirm')]
-        ]
-            
+        report, buttons = await get_loots_report_buttons(user_id_str)
         await event.edit(report, buttons=buttons)
         await event.answer("Loot statistics have been reset to zero.")
-        
-        # ==========================================
+
+    # ==========================================
     # ===== LOGGING COMMANDS (NEW) =====
     # ==========================================
 
@@ -1033,7 +949,6 @@ async def main():
     print("Client started. Use the commands in a private chat with the bot to begin.")
     
     await bot_client.run_until_disconnected()
-
 
 if __name__ == '__main__':
     asyncio.run(main())
