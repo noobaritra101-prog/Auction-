@@ -310,7 +310,7 @@ class UserSessionManager:
         text = event.raw_text
         lower_text = text.lower()
         
-        print(f"\n[{player_name}] ===== NEW BOT MESSAGE RECEIVED =====")
+        print(f"\n[{player_name}] 【📨】𝐍𝐞𝐰 𝐦𝐞𝐬𝐬𝐚𝐠𝐞")
         
         config = get_user_config(user_id_str)
         boss_raid_only = config.get('boss_raid_only', False)
@@ -325,12 +325,6 @@ class UserSessionManager:
                 f"The MythArena bot sent a **Verification Request** (`Click below to verify within 3 min:`).\n"
                 f"Automation has been **STOPPED** automatically. Please check your game chat immediately to avoid a timeout penalty."
             )
-            return
-        
-        if "🎄 You found an" in text:
-            print(f"[{player_name}] EVENT: Christmas gift found. Sending /venture silently.")
-            await asyncio.sleep(1)
-            await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
             return
         
         if "timeover, battle terminated" in lower_text:
@@ -378,7 +372,7 @@ class UserSessionManager:
             await asyncio.sleep(2)
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
         
-        print(f"[{player_name}] ====================================\n")
+        print(f"[{player_name}] ━━━━━━━━━━━━━━━━\n")
 
     async def _handle_battle_turn(self, event, text, buttons, player_name):
         turn_pattern = rf"🌀 Turn: {re.escape(player_name)} \((.*?)\)"
