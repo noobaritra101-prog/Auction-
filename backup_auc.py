@@ -2,16 +2,16 @@ from telethon import TelegramClient, events, Button
 import asyncio
 import re
 import os
+import sys
 import shelve
 import json
 from io import BytesIO 
 import datetime 
-import time
-import sys
+import time 
 from collections import deque
 
 # ==========================================================
-# ===== CONFIGURATION =====
+# ===== CONFIG - MUST BE EDITED BEFORE RUNNING! =====
 # ==========================================================
 API_ID = 1747534
 API_HASH = '5a2684512006853f2e48aca9652d83ea'
@@ -20,21 +20,34 @@ OWNER_ID = 5716292610
 GAME_BOT_ID = 7847266656 
 VENTURE_COMMAND = '/venture'
 SESSION_DIR = 'user_sessions'
+
+# Ensure session directory exists
 os.makedirs(SESSION_DIR, exist_ok=True)
-USER_STATES = {}
-USER_CONFIGS = {} 
+
+# File Paths
 CONFIG_FILE = os.path.join(SESSION_DIR, 'configs.db')
-USER_STATS = {}
 STATS_FILE = os.path.join(SESSION_DIR, 'stats.db')
 LOG_FILE = 'bot_logs.txt'
 
-# Throttling constants
-SAVE_INTERVAL_SECONDS = 30 
+# In-Memory Storage
+USER_STATES = {}
+USER_CONFIGS = {} 
+USER_STATS = {}
+
+# Persistence Throttling
+SAVE_INTERVAL_SECONDS = 30  
 last_save_time = 0
 
-# ==========================================================
-# ===== LOGGING SYSTEM (NEW) =====
-# ==========================================================
+# ===== GLOBAL STATE (NEW) =====
+GLOBAL_STATE = {
+    'paused': False,
+    'last_response_time': 0.0, # Seconds
+    'start_time': time.time()
+}
+
+# ========================================
+# ===== LOGGING SYSTEM =====
+# ========================================
 
 class DualLogger:
     """Redirects print statements to both console and a file."""
@@ -67,10 +80,11 @@ if not isinstance(sys.stdout, DualLogger):
     sys.stdout = DualLogger(LOG_FILE)
 
 # ==========================================================
-# ===== UTILITY FUNCTIONS =====
+# ===== Persistence and Utility Functions =====
 # ==========================================================
 
 def load_configs():
+    """Loads user configurations and stats from persistent files."""
     global USER_CONFIGS, USER_STATS
     try:
         with shelve.open(CONFIG_FILE) as db:
@@ -83,10 +97,16 @@ def load_configs():
         print(f"Warning: Could not load configurations/stats: {e}")
 
 def save_configs(force=False):
+    """
+    Saves current user configurations and stats to persistent files.
+    Only saves if 'force' is True or if the time interval has passed.
+    """
     global last_save_time
+    
     current_time = time.time()
     if not force and (current_time - last_save_time) < SAVE_INTERVAL_SECONDS:
         return 
+        
     try:
         with shelve.open(CONFIG_FILE) as db:
             db.clear()
@@ -94,11 +114,13 @@ def save_configs(force=False):
         with shelve.open(STATS_FILE) as db:
             db.clear()
             db.update(USER_STATS)
+        
         last_save_time = current_time 
     except Exception as e:
         print(f"Error saving configurations/stats: {e}")
 
 def get_user_config(user_id):
+    """Retrieves config, or initializes a new entry if none exists."""
     user_id_str = str(user_id)
     if user_id_str not in USER_CONFIGS:
         USER_CONFIGS[user_id_str] = {
@@ -110,6 +132,7 @@ def get_user_config(user_id):
     return USER_CONFIGS[user_id_str]
 
 def get_user_stats(user_id):
+    """Retrieves stats, or initializes a new entry."""
     user_id_str = str(user_id)
     if user_id_str not in USER_STATS:
         USER_STATS[user_id_str] = {
@@ -122,6 +145,7 @@ def get_user_stats(user_id):
     return USER_STATS[user_id_str]
 
 def is_fully_configured(config):
+    """Checks if a user has all required settings and a session."""
     return (config.get('player_name') and 
             config.get('chat_id') and 
             config.get('session_path') and 
@@ -162,9 +186,9 @@ def build_log_keyboard(is_error_view=False):
         [Button.inline("Clear Log 🗑️", data=b'log_clear_confirm')]
     ]
     return buttons
-
+    
 # ==========================================================
-# ===== CORE BOT LOGIC =====
+# ===== CORE BOT LOGIC (Handles Game State per User) =====
 # ==========================================================
 
 class UserSessionManager:
@@ -222,16 +246,17 @@ class UserSessionManager:
                 await asyncio.sleep(2)
         
         return None
-
+        
     def register_game_handlers(self, user_client, user_id_str):
         player_name = get_user_config(user_id_str)['player_name']
+        chat_id = get_user_config(user_id_str)['chat_id']
         
         async def handle_game_message(event):
             await self._game_router(event, user_id_str, player_name)
 
-        chat_id = get_user_config(user_id_str)['chat_id']
         user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
         user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
+        
         print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
 
     async def start_venture_loop(self, user_id):
@@ -282,30 +307,32 @@ class UserSessionManager:
         gems = 0
         
         if coins_match:
-            try:
-                coins = int(coins_match.group(1))
-            except ValueError:
-                pass
+            try: coins = int(coins_match.group(1))
+            except: pass
         
         if gems_match:
-            try:
-                gems = int(gems_match.group(1)) 
-            except ValueError:
-                pass
+            try: gems = int(gems_match.group(1)) 
+            except: pass
                 
         if coins > 0 or gems > 0 or result:
             stats['coins'] += coins
             stats['gems'] += gems
             stats['last_updated'] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             save_configs() 
-            print(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result.capitalize() if result else 'N/A'}")
-        else:
-             print(f"[{get_user_config(user_id_str)['player_name']}] WARNING: Could not find parsable Coins/Gems or Result in battle report.")
+            print(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result}")
 
+    # ===== UPDATED ROUTER WITH PAUSE CHECK & RESPONSE TIMING =====
     async def _game_router(self, event, user_id_str, player_name):
+        # 1. Check Global Pause
+        if GLOBAL_STATE['paused']:
+            return
+
         client_data = self.active_clients.get(user_id_str)
         if not client_data or not client_data['venture_active']:
             return
+
+        # 2. Start Timer
+        process_start = time.time()
 
         text = event.raw_text
         lower_text = text.lower()
@@ -315,15 +342,13 @@ class UserSessionManager:
         config = get_user_config(user_id_str)
         boss_raid_only = config.get('boss_raid_only', False)
 
-        # --- Security Check Logic ---
+        # --- Security Check ---
         if "click below to verify within 3 min" in lower_text:
             print(f"[{player_name}] SECURITY ACTION: Verification request detected! Stopping loop.")
             client_data['venture_active'] = False
             await self.main_client.send_message(
                 int(user_id_str), 
-                f"🚨 **SECURITY ALERT for {player_name}:**\n"
-                f"The MythArena bot sent a **Verification Request** (`Click below to verify within 3 min:`).\n"
-                f"Automation has been **STOPPED** automatically. Please check your game chat immediately to avoid a timeout penalty."
+                f"🚨 **SECURITY ALERT for {player_name}:**\nVerification detected. Automation STOPPED."
             )
             return
         
@@ -360,11 +385,6 @@ class UserSessionManager:
                         await event.click(text="⚔️ Fight")
                         await asyncio.sleep(2) 
                         print(f"[{player_name}] Successfully clicked 'Fight'.")
-                    else:
-                        print(f"[{player_name}] WARNING: Encountered message received, but '⚔️ Fight' button was not found.")
-                else:
-                    print(f"[{player_name}] WARNING: Encountered message received, but no buttons were found.")
-
             except Exception as e:
                 print(f"[{player_name}] ERROR clicking 'Fight' button: {e}")
         
@@ -379,26 +399,26 @@ class UserSessionManager:
             await client_data['client'].send_message(GAME_BOT_ID, VENTURE_COMMAND)
         
         print(f"[{player_name}] ====================================\n")
+        
+        # 3. End Timer
+        GLOBAL_STATE['last_response_time'] = round(time.time() - process_start, 3)
 
     async def _handle_battle_turn(self, event, text, buttons, player_name):
         turn_pattern = rf"🌀 Turn: {re.escape(player_name)} \((.*?)\)"
         turn_match = re.search(turn_pattern, text)
         
-        if not turn_match:
-            return
+        if not turn_match: return
 
         character_name = turn_match.group(1).strip()
         char_status_pattern = rf".*?{re.escape(character_name)} \((\d+) / (\d+)\)"
         status_match = re.search(char_status_pattern, text)
         
         if not status_match or not buttons:
-            print(f"[{player_name}] WARNING: My turn with {character_name}, but couldn't parse cooldowns or buttons missing.")
             return
 
         skill_cd = int(status_match.group(1))
         ult_cd = int(status_match.group(2))
-        print(f"[{player_name}] ACTION: My turn with {character_name}. (Skill CD: {skill_cd}, Ult CD: {ult_cd})")
-
+        
         buttons_flat = [b for row in buttons.rows for b in row.buttons]
         
         btn_ultimate = next((b for b in buttons_flat if 'Ultimate' in b.text), None)
@@ -411,50 +431,33 @@ class UserSessionManager:
         
         try:
             if has_action_buttons:
-                # --- STAGE 1: ACTION SELECTION ---
                 action_clicked = False
-                
                 if btn_ultimate and ult_cd == 0:
                     print(f"[{player_name}] DECISION: Using Ultimate: {btn_ultimate.text}")
                     await event.click(text=btn_ultimate.text) 
                     action_clicked = True
-                    
                 elif btn_skill and skill_cd == 0:
                     print(f"[{player_name}] DECISION: Using Skill: {btn_skill.text}")
                     await event.click(text=btn_skill.text)
                     action_clicked = True
-                    
                 elif btn_basic and not action_clicked:
                     print(f"[{player_name}] DECISION: Using Basic Attack: {btn_basic.text}")
                     await event.click(text=btn_basic.text)
-                    action_clicked = True
-            
             else:
-                # --- STAGE 2: TARGET SELECTION ---
                 non_target_buttons = ['ℹ️ Info', '🏃 Run', '⬅️ Back']
                 target_button = next((b for b in buttons_flat if b.text not in non_target_buttons), None)
-                
                 if target_button:
                     print(f"[{player_name}] DECISION: Attacking target: {target_button.text}")
                     await event.click(text=target_button.text)
-                else:
-                    print(f"[{player_name}] DEBUG: Target Phase: No valid target button found. Waiting for next message.")
-
         except Exception as e:
-            print(f"[{player_name}] FATAL ERROR clicking battle button: {e}. Check button format.")
+            print(f"[{player_name}] FATAL ERROR clicking battle button: {e}")
 
 # ==========================================================
 # ===== MAIN BOT HANDLERS =====
 # ==========================================================
 
 async def main():
-    if BOT_TOKEN == '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y':
-        print("\n\n" + "="*50)
-        print("Starting Bot with Token...")
-        print("="*50 + "\n")
-
     load_configs()
-
     print("Connecting to Telegram Bot (Console Mode)...")
     
     bot_client = TelegramClient('bot_console', API_ID, API_HASH)
@@ -469,162 +472,242 @@ async def main():
     def is_owner(event):
         return event.sender_id == OWNER_ID
 
-    # --- Config Commands ---
+    # ==========================================================
+    # ===== NEW ADMIN PANEL & POWER COMMANDS =====
+    # ==========================================================
+
+    def get_uptime():
+        delta = datetime.timedelta(seconds=int(time.time() - GLOBAL_STATE['start_time']))
+        return str(delta)
+
+    async def get_telegram_ping(client):
+        start = time.time()
+        msg = await client.send_message("me", "ping") 
+        end = time.time()
+        await msg.delete()
+        return round((end - start) * 1000, 2) 
+
+    @bot_client.on(events.NewMessage(pattern='/panel', func=is_owner))
+    async def admin_panel(event):
+        await show_panel_home(event)
+
+    async def show_panel_home(event, edit=False):
+        ping = await get_telegram_ping(event.client)
+        uptime = get_uptime()
+        active_count = sum(1 for c in manager.active_clients.values() if c['client'].is_connected())
+        total_users = len(USER_CONFIGS)
+        resp_time = GLOBAL_STATE['last_response_time']
+        
+        status_icon = "🔴 PAUSED" if GLOBAL_STATE['paused'] else "🟢 ACTIVE"
+        
+        text = (
+            f"🎛 **MYTHARENA CONTROL PANEL**\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"**Status:** {status_icon}\n"
+            f"**Uptime:** `{uptime}`\n"
+            f"**Ping:** `{ping} ms`\n"
+            f"**Response Latency:** `{resp_time}s`\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"**Active Sessions:** `{active_count} / {total_users}`\n"
+        )
+
+        buttons = [
+            [
+                Button.inline("👥 Manage Users", data=b'panel_users'),
+                Button.inline("⚡ Power Options", data=b'panel_power')
+            ],
+            [
+                Button.inline("🔄 Refresh Stats", data=b'panel_refresh'),
+                Button.inline("❌ Close", data=b'panel_close')
+            ]
+        ]
+
+        if edit:
+            await event.edit(text, buttons=buttons)
+        else:
+            await event.reply(text, buttons=buttons)
+
+    # --- Callbacks for Panel Navigation ---
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_refresh'))
+    async def panel_refresh_cb(event):
+        await show_panel_home(event, edit=True)
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_close'))
+    async def panel_close_cb(event):
+        await event.delete()
+
+    # --- Power Options ---
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_power'))
+    async def panel_power_cb(event):
+        pause_text = "▶️ Resume Bot" if GLOBAL_STATE['paused'] else "⏸ Pause Bot"
+        
+        text = "⚡ **Power & Maintenance**\nChoose an action:"
+        
+        buttons = [
+            [Button.inline(pause_text, data=b'panel_toggle_pause')],
+            [Button.inline("🔁 Restart Process", data=b'panel_restart')],
+            [Button.inline("💀 Shutdown", data=b'panel_shutdown')],
+            [Button.inline("🔙 Back", data=b'panel_refresh')]
+        ]
+        await event.edit(text, buttons=buttons)
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_toggle_pause'))
+    async def panel_toggle_pause_cb(event):
+        GLOBAL_STATE['paused'] = not GLOBAL_STATE['paused']
+        state_text = "PAUSED" if GLOBAL_STATE['paused'] else "RESUMED"
+        await event.answer(f"Bot operations {state_text}!", alert=True)
+        await panel_power_cb(event)
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_restart'))
+    async def panel_restart_cb(event):
+        await event.edit("🔄 **Restarting...**\nPlease wait 5-10 seconds.")
+        save_configs(force=True)
+        os.execl(sys.executable, sys.executable, *sys.argv)
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_shutdown'))
+    async def panel_shutdown_cb(event):
+        await event.edit("💀 **Shutting down...**\nGoodbye.")
+        save_configs(force=True)
+        sys.exit()
+
+    # --- User Management (Loot & Forceout) ---
+
+    @bot_client.on(events.CallbackQuery(pattern=b'panel_users'))
+    async def panel_users_cb(event):
+        if not USER_CONFIGS:
+            await event.answer("No users configured.", alert=True)
+            return
+
+        buttons = []
+        for uid_str, config in USER_CONFIGS.items():
+            name = config.get('player_name', 'Unknown')
+            is_active = uid_str in manager.active_clients
+            icon = "🟢" if is_active else "⚪️"
+            buttons.append([Button.inline(f"{icon} {name}", data=f'p_user_{uid_str}'.encode())])
+        
+        buttons.append([Button.inline("🔙 Back", data=b'panel_refresh')])
+        await event.edit("👥 **User Management**\nSelect a user to view details:", buttons=buttons)
+
+    @bot_client.on(events.CallbackQuery(pattern=r'p_user_(\d+)'))
+    async def panel_user_details_cb(event):
+        target_id = event.pattern_match.group(1).decode()
+        config = get_user_config(target_id)
+        stats = get_user_stats(target_id)
+        name = config.get('player_name', 'Unknown')
+        
+        text = (
+            f"👤 **User: {name}** (`{target_id}`)\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"💰 **Coins:** {stats['coins']}\n"
+            f"💎 **Gems:** {stats['gems']}\n"
+            f"⚔️ **W/L:** {stats['victories']} / {stats['defeats']}\n"
+            f"🔄 **Last Update:** {stats['last_updated'] or 'Never'}\n"
+        )
+        
+        buttons = [
+            [Button.inline("🚪 Force Logout (Kick)", data=f'p_kick_{target_id}'.encode())],
+            [Button.inline("🔙 Back to Users", data=b'panel_users')]
+        ]
+        await event.edit(text, buttons=buttons)
+
+    @bot_client.on(events.CallbackQuery(pattern=r'p_kick_(\d+)'))
+    async def panel_kick_cb(event):
+        target_id = event.pattern_match.group(1).decode()
+        config = get_user_config(target_id)
+        name = config.get('player_name', 'Unknown')
+        
+        buttons = [
+            [Button.inline("✅ Yes, Delete Session", data=f'p_kick_confirm_{target_id}'.encode())],
+            [Button.inline("❌ Cancel", data=f'p_user_{target_id}'.encode())]
+        ]
+        await event.edit(f"⚠️ **Confirm Forceout?**\n\nAre you sure you want to kick **{name}**?\nThis will stop their loop and delete their session file.", buttons=buttons)
+
+    @bot_client.on(events.CallbackQuery(pattern=r'p_kick_confirm_(\d+)'))
+    async def panel_kick_confirm_cb(event):
+        target_id = event.pattern_match.group(1).decode()
+        
+        if target_id in manager.active_clients:
+            try:
+                await manager.active_clients[target_id]['client'].disconnect()
+            except: pass
+            del manager.active_clients[target_id]
+        
+        config = get_user_config(target_id)
+        session_path = config.get('session_path')
+        if session_path and os.path.exists(session_path):
+            os.remove(session_path)
+            
+        config['session_path'] = None
+        save_configs(force=True)
+        
+        await event.answer(f"User {target_id} has been forced out.", alert=True)
+        await panel_users_cb(event)
+
+    # ==========================================================
+    # ===== STANDARD CONFIG COMMANDS =====
+    # ==========================================================
 
     @bot_client.on(events.NewMessage(pattern='/set_name (.*)'))
     async def set_player_name(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
         player_name = event.pattern_match.group(1).strip()
-        
         config['player_name'] = player_name
-        save_configs(force=True)
-        
-        reply = f"✅ **Player Name Set:** `{player_name}`. "
-        reply += "\n\n**IMPORTANT:** This name must exactly match your name in the game bot."
-        reply += "\nUse `/status` to check your configuration."
-        await event.reply(reply)
+        save_configs(force=True) 
+        await event.reply(f"✅ **Player Name Set:** `{player_name}`.")
 
     @bot_client.on(events.NewMessage(pattern=r'/set_chat (-?\d+)'))
     async def set_chat_id(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         try:
             chat_id = int(event.pattern_match.group(1)) 
-        except ValueError:
-            await event.reply("❌ Invalid Chat ID. Please provide a numeric ID (e.g., `-1001234567890`).")
-            return
-        
-        config['chat_id'] = chat_id
-        save_configs(force=True)
-        
-        reply = f"✅ **Target Chat ID Set:** `{chat_id}`.\n"
-        reply += "⚠️ **IMPORTANT:** This should be the Chat ID of the game bot itself (`7847266656`) or the group where you play."
-        reply += "\n\nUse `/status` to check your configuration."
-        await event.reply(reply)
-
-    @bot_client.on(events.NewMessage(pattern='/sessionexport'))
-    async def export_session(event):
-        user_id_str = str(event.sender_id)
-        config = get_user_config(user_id_str)
-
-        if not config['player_name'] and not config['chat_id']:
-            await event.reply("❌ Cannot export. Please set your Player Name and Target Chat ID first using `/set_name` and `/set_chat`.")
-            return
-
-        export_data = {
-            'player_name': config.get('player_name'),
-            'chat_id': config.get('chat_id')
-        }
-        
-        export_json = json.dumps(export_data, indent=4)
-        file_name = f'config_session_{user_id_str}.json'
-        
-        export_file = BytesIO(export_json.encode('utf-8'))
-        export_file.name = file_name
-        
-        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance.', file=export_file)
-
-    @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
-    async def import_session(event):
-        if not event.is_reply:
-            await event.reply("❌ Please **reply** to the exported JSON file with `/sessionimport` to import your settings.")
-            return
-
-        replied_message = await event.get_reply_message()
-        
-        if not replied_message or not replied_message.file or replied_message.file.ext != '.json':
-            await event.reply("❌ The replied message must be the exported JSON configuration file.")
-            return
-            
-        user_id_str = str(event.sender_id)
-
-        try:
-            file_bytes = await replied_message.download_media(bytes)
-            file_content = file_bytes.decode('utf-8')
-            import_data = json.loads(file_content)
-
-            new_name = import_data.get('player_name')
-            new_chat_id = import_data.get('chat_id')
-            
-            if not new_name or new_chat_id is None:
-                 await event.reply("❌ The JSON file is corrupted or missing `player_name` or `chat_id`.")
-                 return
-
-            config = get_user_config(user_id_str)
-            config['player_name'] = new_name
-            try:
-                config['chat_id'] = int(new_chat_id)
-            except ValueError:
-                await event.reply("❌ Chat ID inside the file is invalid. Cannot import.")
-                return
-
+            config['chat_id'] = chat_id
             save_configs(force=True)
-            
-            reply = f"🎉 **Session Configuration Imported!**\n"
-            reply += f"Player Name set to: `{new_name}`\n"
-            reply += f"Target Chat ID set to: `{config['chat_id']}`\n\n"
-            reply += "Please now run `/start_login` to create your active Telegram session."
-            
-            await event.reply(reply)
-            
-        except Exception as e:
-            print(f"Error during session import: {e}")
-            await event.reply(f"❌ An error occurred during import: {e}")
+            await event.reply(f"✅ **Target Chat ID Set:** `{chat_id}`.")
+        except ValueError:
+            await event.reply("❌ Invalid Chat ID.")
 
     @bot_client.on(events.NewMessage(pattern='/start_login'))
     async def start_login(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         session_path = os.path.join(SESSION_DIR, f'{user_id_str}.session')
         config['session_path'] = session_path
         
         if os.path.exists(session_path):
             await event.reply("✅ **Session Found!** Attempting to connect...")
-            
             client = await manager.init_user_client(user_id_str, config)
             if client:
-                await event.reply("🎉 **Login Successful!** You are now ready to start the venture loop.")
+                await event.reply("🎉 **Login Successful!** Ready for loop.")
                 USER_STATES.pop(user_id_str, None) 
             else:
-                if os.path.exists(session_path):
-                    os.remove(session_path)
-                    print(f"Deleted corrupted session file for {user_id_str}.")
-                
+                os.remove(session_path)
                 USER_STATES[user_id_str] = {'state': 'waiting_phone'}
-                await event.reply("❌ Session failed to connect. Please provide your **phone number** (e.g., `+14445556666`) to log in again.")
+                await event.reply("❌ Session failed. Enter phone number (e.g. `+12223334444`):")
             return
 
         USER_STATES[user_id_str] = {'state': 'waiting_phone'}
-        await event.reply("⚠️ **New Login:** Please provide your **phone number** (e.g., `+14445556666`).")
+        await event.reply("⚠️ **New Login:** Enter phone number (e.g. `+12223334444`):")
 
     @bot_client.on(events.NewMessage(pattern='/status'))
     async def check_status(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         session_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['client'].is_connected()
         venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
         boss_raid_only = config.get('boss_raid_only', False)
         
-        status_text = f"**User Configuration Status**\n"
-        status_text += f"━━━━━━━━━━━━━━━━ \n"
-        status_text += f"**Player Name:** `{config['player_name'] or '❌ Not Set'}`\n"
-        status_text += f"**Target Chat ID:** `{config['chat_id'] or '❌ Not Set'}`\n"
-        status_text += f"**Session File:** `{config['session_path'] or '❌ Not Logged In'}`\n"
-        status_text += f"**Session Active:** {'✅ Yes' if session_active else '❌ No'}\n"
-        status_text += f"**Venture Loop:** {'✅ Running' if venture_active else '❌ Stopped'}\n"
-        status_text += f"**Boss Raid Mode:** {'✅ ON' if boss_raid_only else '❌ OFF'} (`/boss_mode`)\n" 
-        
-        if not is_fully_configured(config) or not session_active:
-             status_text += "\n\n**Next Steps:**\n"
-             if not config['player_name'] or not config['chat_id']:
-                 status_text += "1. Use `/set_name <Your Player Name>` and `/set_chat <Chat ID>` to configure.\n"
-             if not session_active:
-                 status_text += "2. Use `/start_login` to log into your account."
-        
+        status_text = (
+            f"**User Configuration Status**\n━━━━━━━━━━━━━━━━ \n"
+            f"**Player Name:** `{config['player_name'] or '❌ Not Set'}`\n"
+            f"**Target Chat:** `{config['chat_id'] or '❌ Not Set'}`\n"
+            f"**Session:** {'✅ Active' if session_active else '❌ Inactive'}\n"
+            f"**Venture Loop:** {'✅ Running' if venture_active else '❌ Stopped'}\n"
+            f"**Boss Mode:** {'✅ ON' if boss_raid_only else '❌ OFF'}\n"
+        )
         await event.reply(status_text)
         
     @bot_client.on(events.NewMessage(pattern='/delete_session'))
@@ -634,65 +717,49 @@ async def main():
         session_path = config.get('session_path')
         
         if user_id_str in manager.active_clients:
-            try:
-                await manager.active_clients[user_id_str]['client'].disconnect()
-            except:
-                pass
+            try: await manager.active_clients[user_id_str]['client'].disconnect()
+            except: pass
             del manager.active_clients[user_id_str]
         
         if session_path and os.path.exists(session_path):
             os.remove(session_path)
             config['session_path'] = None
             save_configs(force=True)
-            await event.reply("🗑️ **Session Deleted.** Your account is now logged out. Use `/start_login` to log in again.")
+            await event.reply("🗑️ **Session Deleted.**")
         else:
-            await event.reply("No active session file found to delete.")
+            await event.reply("No session file found.")
 
     @bot_client.on(events.NewMessage(pattern='/boss_mode'))
     async def boss_mode_command(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
         is_on = config.get('boss_raid_only', False)
-        
-        status_emoji = '✅ ON' if is_on else '❌ OFF'
-        data_payload = b'toggle_boss_raid' 
+        status = '✅ ON' if is_on else '❌ OFF'
         
         await event.reply(
-            f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
-            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses. All normal encounters will be skipped.",
-            buttons=[
-                Button.inline(f"Toggle to {'OFF' if is_on else 'ON'}", data=data_payload)
-            ]
+            f"**Boss Raid Only:** {status}\nIf ON, skips normal monsters.",
+            buttons=[Button.inline(f"Toggle to {'OFF' if is_on else 'ON'}", data=b'toggle_boss_raid')]
         )
 
     @bot_client.on(events.CallbackQuery(data=b'toggle_boss_raid'))
     async def toggle_boss_raid_callback(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         new_state = not config.get('boss_raid_only', False)
         config['boss_raid_only'] = new_state
-        save_configs(force=True) 
-        
-        status_emoji = '✅ ON' if new_state else '❌ OFF'
-        
+        save_configs(force=True)
+        status = '✅ ON' if new_state else '❌ OFF'
         await event.edit(
-            f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
-            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses.",
-            buttons=[
-                Button.inline(f"Toggle to {'OFF' if new_state else 'ON'}", data=b'toggle_boss_raid')
-            ]
+            f"**Boss Raid Only:** {status}\nIf ON, skips normal monsters.",
+            buttons=[Button.inline(f"Toggle to {'OFF' if new_state else 'ON'}", data=b'toggle_boss_raid')]
         )
-        await event.answer(f"Boss Raid Mode set to {status_emoji}")
-    
-    # --- Login Handler ---
 
+    # --- Login Interaction ---
     @bot_client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and e.raw_text[0] != '/'))
     async def login_input_handler(event):
         user_id_str = str(event.sender_id)
         user_state = USER_STATES.get(user_id_str)
-        if not user_state:
-            return 
+        if not user_state: return 
 
         current_state = user_state['state']
         user_input = event.raw_text.strip()
@@ -701,66 +768,54 @@ async def main():
             if current_state == 'waiting_phone':
                 await event.reply("Processing phone number...")
                 session_path = get_user_config(user_id_str)['session_path']
-                
                 temp_client = TelegramClient(session_path, API_ID, API_HASH)
                 await temp_client.connect()
                 
                 code_sent_obj = await temp_client.send_code_request(user_input)
-                hash_string = code_sent_obj.phone_code_hash
-
-                user_state['client_context'] = {'client': temp_client, 'phone': user_input, 'code_hash': hash_string}
+                user_state['client_context'] = {
+                    'client': temp_client, 'phone': user_input, 'code_hash': code_sent_obj.phone_code_hash
+                }
                 user_state['state'] = 'waiting_code'
-                await event.reply("✅ Code sent! Please enter the **OTP code** you received in Telegram.")
+                await event.reply("✅ Code sent! Enter the OTP code:")
 
             elif current_state == 'waiting_code':
-                await event.reply("Processing OTP code...")
+                await event.reply("Processing OTP...")
                 context = user_state['client_context']
-                clean_input = user_input.replace(' ', '')
-                
                 try:
-                    await context['client'].sign_in(context['phone'], clean_input, phone_code_hash=context['code_hash'])
-                    
+                    await context['client'].sign_in(context['phone'], user_input.replace(' ', ''), phone_code_hash=context['code_hash'])
                     config = get_user_config(user_id_str)
                     config['session_path'] = context['client'].session.filename
                     save_configs(force=True) 
-                    
                     await context['client'].disconnect()
                     await asyncio.sleep(2) 
                     
-                    permanent_client = await manager.init_user_client(user_id_str, config)
-                    
-                    if permanent_client:
+                    if await manager.init_user_client(user_id_str, config):
                         USER_STATES.pop(user_id_str) 
-                        await event.reply("🎉 **Login Successful!** Your session is now saved and active. You can now use `/start_venture_loop`.")
+                        await event.reply("🎉 **Login Successful!**")
                     else:
                         USER_STATES.pop(user_id_str) 
-                        await event.reply("❌ **Login Partial Failure:** Credentials saved, but failed to establish continuous connection. Please try `/start_login` again.")
-
+                        await event.reply("❌ Saved credentials but failed to connect.")
                 except Exception as e:
-                    if 'client' in context and context['client'].is_connected():
-                         await context['client'].disconnect()
-                    await event.reply(f"❌ **Login Error:** {e}\n\nIf you use **Two-Factor Authentication**, please **disable it** to log in with this script. Please restart the login with `/start_login`.")
+                    if 'client' in context: await context['client'].disconnect()
+                    await event.reply(f"❌ **Login Error:** {e}\nRestart with `/start_login`.")
 
         except Exception as e:
-            await event.reply(f"An unexpected error occurred during login: {e}\nPlease try restarting the login with `/start_login`.")
+            await event.reply(f"Error: {e}")
             USER_STATES.pop(user_id_str, None) 
             
-    # --- Loop Control ---
-
+    # --- Loop Controls ---
     @bot_client.on(events.NewMessage(pattern='/start_venture_loop'))
     async def start_loop_command(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
-        
         if not is_fully_configured(config):
-            await event.reply("❌ **Configuration Required.** Ensure your player name and chat ID are set, and you are logged in with `/start_login`.")
+            await event.reply("❌ Config missing. Set Name, Chat ID & Login first.")
             return
 
-        if user_id_str not in manager.active_clients or not manager.active_clients[user_id_str]['client'].is_connected():
-            await event.reply("Attempting to connect your session...")
-            client = await manager.init_user_client(user_id_str, config)
-            if not client:
-                 await event.reply("❌ Could not connect your session. Please try `/start_login` again.")
+        if user_id_str not in manager.active_clients:
+            await event.reply("Connecting session...")
+            if not await manager.init_user_client(user_id_str, config):
+                 await event.reply("❌ Could not connect session.")
                  return
 
         started, message = await manager.start_venture_loop(user_id_str)
@@ -772,182 +827,80 @@ async def main():
         stopped, message = manager.stop_venture_loop(user_id_str)
         await event.reply(message)
     
-    @bot_client.on(events.NewMessage(pattern='/status_of_all', func=is_owner))
-    async def status_of_all_command(event):
-        if not USER_CONFIGS:
-            await event.reply("❌ No users configured yet.")
-            return
-
-        report = " 📊 All User Status Report\n"
-        
-        for user_id_str, config in USER_CONFIGS.items():
-            user_id = int(user_id_str)
-            
-            session_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['client'].is_connected()
-            venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
-            boss_raid_only = config.get('boss_raid_only', False)
-
-            report += f"\n━━━━━ User ID: `{user_id}` ━━━━━\n"
-            report += f"**Name:** `{config['player_name'] or 'N/A'}`\n"
-            report += f"**Chat ID:** `{config['chat_id'] or 'N/A'}`\n"
-            report += f"**Login Status:** {'✅ Logged In' if session_active else '❌ Logged Out'}\n"
-            report += f"**Venture Loop:** {'🏃 Running' if venture_active else '🛑 Stopped'}\n"
-            report += f"**Boss Mode:** {'⚔️ ON' if boss_raid_only else '😴 OFF'}\n"
-            
-        await event.reply(report)
-
-    # --- Loot Handlers ---
-
+    # --- Loot Reports ---
     async def get_loots_report_buttons(user_id_str):
         stats = get_user_stats(user_id_str)
         config = get_user_config(user_id_str)
         name = config['player_name'] or "Player"
         
-        report = f"💰 {name}'s Accumulated Loot\n"
-        report += "━━━━━━━━━━━━━━━━\n"
-        report += f"**Player Name:** `{name}`\n"
-        report += f"**Victories:** `{stats['victories']}`\n"
-        report += f"**Defeats:** `{stats['defeats']}`\n"
-        report += f"**Total Coins:** `{stats['coins']}`\n"
-        report += f"**Total Gems:** `{stats['gems']}`\n"
-        report += "━━━━━━━━━━━━━━━━\n"
-        
-        last_updated = stats['last_updated']
-        if last_updated:
-            report += f"Last update: {last_updated}"
-        else:
-            report += "No battle reports parsed yet. Start your loop!"
-            
+        report = (
+            f"💰 {name}'s Loot\n━━━━━━━━━━━━━━━━ \n"
+            f"**Victories:** `{stats['victories']}` | **Defeats:** `{stats['defeats']}`\n"
+            f"**Coins:** `{stats['coins']}`\n**Gems:** `{stats['gems']}`\n"
+        )
         buttons = [
             [Button.inline("🌀 Refresh", data=b'refresh_loots')],
-            [Button.inline("🔃 Reset Loot", data=b'reset_loots_confirm')]
+            [Button.inline("🔃 Reset", data=b'reset_loots_confirm')]
         ]
         return report, buttons
 
     @bot_client.on(events.NewMessage(pattern='/loots'))
     async def loots_command(event):
-        user_id_str = str(event.sender_id)
-        report, buttons = await get_loots_report_buttons(user_id_str)
+        report, buttons = await get_loots_report_buttons(str(event.sender_id))
         await event.reply(report, buttons=buttons)
 
     @bot_client.on(events.CallbackQuery(data=b'refresh_loots'))
     async def refresh_loots_callback(event):
-        user_id_str = str(event.sender_id)
-        report, buttons = await get_loots_report_buttons(user_id_str)
+        report, buttons = await get_loots_report_buttons(str(event.sender_id))
         await event.edit(report, buttons=buttons)
-        await event.answer("Loot report refreshed.")
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_confirm'))
     async def reset_loots_confirm_callback(event):
-        await event.edit(
-            "⚠️ **Are you sure you want to reset ALL accumulated loot stats?** This cannot be undone.",
-            buttons=[
-                Button.inline("❌ Cancel", data=b'reset_loots_cancel'),
-                Button.inline("✅ Confirm Reset", data=b'reset_loots_execute')
-            ]
-        )
-        await event.answer("Confirmation required to reset stats.")
-
-    @bot_client.on(events.CallbackQuery(data=b'reset_loots_cancel'))
-    async def reset_loots_cancel_callback(event):
-        user_id_str = str(event.sender_id)
-        report, buttons = await get_loots_report_buttons(user_id_str)
-        await event.edit(report, buttons=buttons)
-        await event.answer("Loot reset cancelled.")
+        await event.edit("⚠️ **Reset ALL stats?**", buttons=[
+            [Button.inline("❌ Cancel", data=b'refresh_loots')],
+            [Button.inline("✅ Confirm", data=b'reset_loots_execute')]
+        ])
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_execute'))
     async def reset_loots_execute_callback(event):
         user_id_str = str(event.sender_id)
-        
-        USER_STATS[user_id_str] = {
-            'coins': 0, 'gems': 0, 'victories': 0, 'defeats': 0,
-            'last_updated': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") 
-        }
-        save_configs(force=True) 
-        
+        USER_STATS[user_id_str] = {'coins': 0, 'gems': 0, 'victories': 0, 'defeats': 0, 'last_updated': None}
+        save_configs(force=True)
         report, buttons = await get_loots_report_buttons(user_id_str)
         await event.edit(report, buttons=buttons)
-        await event.answer("Loot statistics have been reset to zero.")
 
-    # ==========================================
-    # ===== LOGGING COMMANDS (NEW) =====
-    # ==========================================
-
-    @bot_client.on(events.NewMessage(pattern='/log'))
+    # --- Logs ---
+    @bot_client.on(events.NewMessage(pattern='/log', func=is_owner))
     async def log_command(event):
-        if not is_owner(event): return 
-        
         logs = get_log_tail(20)
-        message = f"**📜 System Logs (Last 20 lines):**\n\n```{logs}```"
-        
-        if len(message) > 4000: message = message[:4000] + "...(truncated)"
-        
-        await event.reply(message, buttons=build_log_keyboard())
+        await event.reply(f"**📜 Logs:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard())
 
     @bot_client.on(events.CallbackQuery(data=b'log_refresh'))
     async def log_refresh_callback(event):
         logs = get_log_tail(20)
-        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        message = f"**📜 System Logs (Last 20 lines) - {timestamp}:**\n\n```{logs}```"
-        
-        if len(message) > 4000: message = message[:4000] + "..."
-        
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=False))
+        await event.edit(f"**📜 Logs:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard())
 
     @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
     async def log_error_callback(event):
         logs = get_log_tail(20, filter_term="error")
-        if not logs or len(logs) < 5:
-            logs = get_log_tail(20, filter_term="traceback")
-            
-        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n```{logs}```"
-        
-        if len(message) > 4000: message = message[:4000] + "..."
-        
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
+        await event.edit(f"**⚠️ Errors:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard(is_error_view=True))
 
     @bot_client.on(events.CallbackQuery(data=b'log_download'))
     async def log_download_callback(event):
-        if not os.path.exists(LOG_FILE):
-            await event.answer("Log file does not exist!", alert=True)
-            return
-            
-        await event.answer("Uploading log file...")
-        await event.client.send_file(
-            event.chat_id, 
-            LOG_FILE, 
-            caption=f"🗂 **Full System Log**\n📅 {datetime.datetime.now()}",
-            reply_to=event.message_id
-        )
+        if os.path.exists(LOG_FILE):
+            await event.client.send_file(event.chat_id, LOG_FILE, caption="🗂 **Full Log**")
 
     @bot_client.on(events.CallbackQuery(data=b'log_clear_confirm'))
     async def log_clear_confirm(event):
-        await event.edit(
-            "⚠️ **Are you sure you want to delete the log file?**\nThis cannot be undone.",
-            buttons=[
-                [Button.inline("❌ Cancel", data=b'log_refresh')],
-                [Button.inline("✅ Yes, Delete", data=b'log_clear_execute')]
-            ]
-        )
+        await event.edit("⚠️ Delete log file?", buttons=[[Button.inline("❌ No", data=b'log_refresh'), Button.inline("✅ Yes", data=b'log_clear_execute')]])
 
     @bot_client.on(events.CallbackQuery(data=b'log_clear_execute'))
     async def log_clear_execute(event):
-        try:
-            if isinstance(sys.stdout, DualLogger):
-                sys.stdout.clear()
-            else:
-                open(LOG_FILE, 'w').close()
-            
-            await event.edit(
-                "**🗑️ Logs have been cleared.**\nStarting fresh...",
-                buttons=build_log_keyboard()
-            )
-        except Exception as e:
-            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
+        if isinstance(sys.stdout, DualLogger): sys.stdout.clear()
+        else: open(LOG_FILE, 'w').close()
+        await event.edit("🗑️ Logs cleared.", buttons=build_log_keyboard())
 
-    print("Client started. Use the commands in a private chat with the bot to begin.")
-    
+    print("Client started. Use commands in private chat.")
     await bot_client.run_until_disconnected()
 
 if __name__ == '__main__':
