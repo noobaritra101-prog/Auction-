@@ -1,4 +1,5 @@
 from telethon import TelegramClient, events, Button
+from telethon.errors import MessageNotModifiedError
 import asyncio
 import re
 import os
@@ -38,7 +39,7 @@ USER_STATS = {}
 SAVE_INTERVAL_SECONDS = 30  
 last_save_time = 0
 
-# ===== GLOBAL STATE (NEW) =====
+# ===== GLOBAL STATE =====
 GLOBAL_STATE = {
     'paused': False,
     'last_response_time': 0.0, # Seconds
@@ -321,7 +322,7 @@ class UserSessionManager:
             save_configs() 
             print(f"[{get_user_config(user_id_str)['player_name']}] STATS UPDATED: +{coins} Coins, +{gems} Gems. Result: {result}")
 
-    # ===== UPDATED ROUTER WITH PAUSE CHECK & RESPONSE TIMING =====
+    # ===== ROUTER WITH PAUSE CHECK & RESPONSE TIMING =====
     async def _game_router(self, event, user_id_str, player_name):
         # 1. Check Global Pause
         if GLOBAL_STATE['paused']:
@@ -481,10 +482,12 @@ async def main():
         return str(delta)
 
     async def get_telegram_ping(client):
+        """
+        FIXED: Uses get_me() instead of send_message to avoid UserIsBotError.
+        """
         start = time.time()
-        msg = await client.send_message("me", "ping") 
+        await client.get_me() 
         end = time.time()
-        await msg.delete()
         return round((end - start) * 1000, 2) 
 
     @bot_client.on(events.NewMessage(pattern='/panel', func=is_owner))
@@ -505,7 +508,7 @@ async def main():
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"**Status:** {status_icon}\n"
             f"**Uptime:** `{uptime}`\n"
-            f"**Ping:** `{ping} ms`\n"
+            f"**API Latency:** `{ping} ms`\n"
             f"**Response Latency:** `{resp_time}s`\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"**Active Sessions:** `{active_count} / {total_users}`\n"
@@ -523,7 +526,10 @@ async def main():
         ]
 
         if edit:
-            await event.edit(text, buttons=buttons)
+            try:
+                await event.edit(text, buttons=buttons)
+            except MessageNotModifiedError:
+                await event.answer("Stats are up to date.", alert=False)
         else:
             await event.reply(text, buttons=buttons)
 
@@ -852,7 +858,10 @@ async def main():
     @bot_client.on(events.CallbackQuery(data=b'refresh_loots'))
     async def refresh_loots_callback(event):
         report, buttons = await get_loots_report_buttons(str(event.sender_id))
-        await event.edit(report, buttons=buttons)
+        try:
+            await event.edit(report, buttons=buttons)
+        except MessageNotModifiedError:
+            await event.answer("Stats are up to date.", alert=False)
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_confirm'))
     async def reset_loots_confirm_callback(event):
@@ -878,12 +887,18 @@ async def main():
     @bot_client.on(events.CallbackQuery(data=b'log_refresh'))
     async def log_refresh_callback(event):
         logs = get_log_tail(20)
-        await event.edit(f"**📜 Logs:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard())
+        try:
+            await event.edit(f"**📜 Logs:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard())
+        except MessageNotModifiedError:
+            await event.answer("Logs are already up to date!", alert=False)
 
     @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
     async def log_error_callback(event):
         logs = get_log_tail(20, filter_term="error")
-        await event.edit(f"**⚠️ Errors:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard(is_error_view=True))
+        try:
+            await event.edit(f"**⚠️ Errors:**\n\n```{logs[:4000]}```", buttons=build_log_keyboard(is_error_view=True))
+        except MessageNotModifiedError:
+            await event.answer("No new errors found.", alert=False)
 
     @bot_client.on(events.CallbackQuery(data=b'log_download'))
     async def log_download_callback(event):
