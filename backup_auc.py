@@ -156,9 +156,11 @@ def build_log_keyboard(is_error_view=False):
     """Creates the button layout for logs."""
     buttons = [
         [
-            Button.inline("Refresh 🌀", data=b'log_refresh'),
-            Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
-                          data=b'log_filter_error' if not is_error_view else b'log_refresh')
+            Button.inline("Refresh 🌀", data=b'log_refresh_manual')
+        ],
+        [
+             Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
+                          data=b'log_filter_error' if not is_error_view else b'log_refresh_manual')
         ],
         [Button.inline("⬇️ Download Log", data=b'log_download')],
         [Button.inline("Clear Log 🗑️", data=b'log_clear_confirm')]
