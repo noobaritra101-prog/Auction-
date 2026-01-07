@@ -1,9 +1,11 @@
 from telethon import TelegramClient, events, Button
+from telethon.errors import MessageNotModifiedError
 import asyncio
 import re
 import os
 import shelve
 import json
+import zipfile
 from io import BytesIO 
 import datetime 
 import time
@@ -32,8 +34,11 @@ LOG_FILE = 'bot_logs.txt'
 SAVE_INTERVAL_SECONDS = 30 
 last_save_time = 0
 
+# Log Refresh Tasks Registry (msg_id -> asyncio.Task)
+LOG_REFRESH_TASKS = {}
+
 # ==========================================================
-# ===== LOGGING SYSTEM (NEW) =====
+# ===== LOGGING SYSTEM =====
 # ==========================================================
 
 class DualLogger:
@@ -150,13 +155,17 @@ def get_log_tail(lines=20, filter_term=None):
     except Exception as e:
         return f"Error reading logs: {e}"
 
-def build_log_keyboard(is_error_view=False):
+def build_log_keyboard(is_error_view=False, auto_refresh=False):
     """Creates the button layout for logs."""
+    auto_text = "Auto-Refresh: ✅" if auto_refresh else "Auto-Refresh: ❌"
     buttons = [
         [
-            Button.inline("Refresh 🌀", data=b'log_refresh'),
-            Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
-                          data=b'log_filter_error' if not is_error_view else b'log_refresh')
+            Button.inline("Refresh 🌀", data=b'log_refresh_manual'),
+            Button.inline(auto_text, data=b'log_toggle_auto')
+        ],
+        [
+             Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
+                          data=b'log_filter_error' if not is_error_view else b'log_refresh_manual')
         ],
         [Button.inline("⬇️ Download Log", data=b'log_download')],
         [Button.inline("Clear Log 🗑️", data=b'log_clear_confirm')]
@@ -179,10 +188,14 @@ class UserSessionManager:
         user_id_str = str(user_id)
         session_path = config['session_path']
 
+        if not session_path or not os.path.exists(session_path):
+            print(f"User {user_id_str} session file missing at {session_path}")
+            return None
+
         if user_id_str in self.active_clients:
             client_data = self.active_clients[user_id_str]
             if client_data['client'].is_connected():
-                print(f"User {user_id_str} client is already connected.")
+                # print(f"User {user_id_str} client is already connected.")
                 return client_data['client']
             else:
                 print(f"User {user_id_str} client was disconnected. Reconnecting.")
@@ -198,6 +211,12 @@ class UserSessionManager:
                 await user_client.connect() 
                 
                 if user_client.is_connected():
+                    # Verify it's actually authorized
+                    if not await user_client.is_user_authorized():
+                        print(f"User {user_id_str} session connected but not authorized (invalid/expired).")
+                        await user_client.disconnect()
+                        return None
+
                     await asyncio.sleep(2) 
                     if user_client.is_connected():
                         self.register_game_handlers(user_client, user_id_str)
@@ -230,9 +249,14 @@ class UserSessionManager:
             await self._game_router(event, user_id_str, player_name)
 
         chat_id = get_user_config(user_id_str)['chat_id']
-        user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
-        user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
-        print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
+        try:
+            # Ensure chat_id is integer
+            chat_id = int(chat_id)
+            user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
+            user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
+            print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
+        except Exception as e:
+            print(f"Failed to register handlers for {user_id_str}: {e}")
 
     async def start_venture_loop(self, user_id):
         user_id_str = str(user_id)
@@ -322,8 +346,8 @@ class UserSessionManager:
             await self.main_client.send_message(
                 int(user_id_str), 
                 f"🚨 **SECURITY ALERT for {player_name}:**\n"
-                f"The MythArena bot sent a **Verification Request** (`Click below to verify within 3 min:`).\n"
-                f"Automation has been **STOPPED** automatically. Please check your game chat immediately to avoid a timeout penalty."
+                f"The MythArena bot sent a **Verification Request**.\n"
+                f"Automation has been **STOPPED** automatically. Check game chat immediately."
             )
             return
         
@@ -498,74 +522,130 @@ async def main():
         reply += "\n\nUse `/status` to check your configuration."
         await event.reply(reply)
 
+    # --- ZIP EXPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
 
         if not config['player_name'] and not config['chat_id']:
-            await event.reply("❌ Cannot export. Please set your Player Name and Target Chat ID first using `/set_name` and `/set_chat`.")
+            await event.reply("❌ Cannot export. Please set your Player Name and Target Chat ID first.")
             return
 
+        # Prepare JSON data
         export_data = {
             'player_name': config.get('player_name'),
             'chat_id': config.get('chat_id')
         }
+        json_content = json.dumps(export_data, indent=4)
         
-        export_json = json.dumps(export_data, indent=4)
-        file_name = f'config_session_{user_id_str}.json'
+        # Prepare Session File Path
+        session_path = config.get('session_path')
         
-        export_file = BytesIO(export_json.encode('utf-8'))
-        export_file.name = file_name
+        # Create ZIP in memory
+        zip_buffer = BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            # Add Config JSON
+            zip_file.writestr('config.json', json_content)
+            
+            # Add Session File if it exists
+            if session_path and os.path.exists(session_path):
+                # We rename it to generic 'session.session' inside the zip or keep original name
+                # Let's keep it generic inside zip for portability
+                zip_file.write(session_path, arcname='user_session.session')
+                include_session = True
+            else:
+                include_session = False
         
-        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance.', file=export_file)
+        zip_buffer.seek(0)
+        zip_buffer.name = f"bot_backup_{user_id_str}.zip"
+        
+        msg = "✅ **Full Backup Exported!**\n"
+        msg += "This ZIP contains your configuration"
+        if include_session:
+            msg += " **AND your active Login Session**.\n"
+            msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
+        else:
+            msg += ", but **NO session file** was found (login required on import)."
+            
+        await event.reply(msg, file=zip_buffer)
 
+    # --- ZIP IMPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
     async def import_session(event):
         if not event.is_reply:
-            await event.reply("❌ Please **reply** to the exported JSON file with `/sessionimport` to import your settings.")
+            await event.reply("❌ Please **reply** to the exported `.zip` or `.json` file with `/sessionimport`.")
             return
 
         replied_message = await event.get_reply_message()
-        
-        if not replied_message or not replied_message.file or replied_message.file.ext != '.json':
-            await event.reply("❌ The replied message must be the exported JSON configuration file.")
+        if not replied_message or not replied_message.file:
+            await event.reply("❌ The replied message must contain a file.")
             return
-            
-        user_id_str = str(event.sender_id)
 
+        file_ext = replied_message.file.ext
+        user_id_str = str(event.sender_id)
+        
         try:
             file_bytes = await replied_message.download_media(bytes)
-            file_content = file_bytes.decode('utf-8')
-            import_data = json.loads(file_content)
+            
+            # Case 1: ZIP Import (Config + Session)
+            if file_ext == '.zip':
+                with zipfile.ZipFile(BytesIO(file_bytes)) as zf:
+                    file_list = zf.namelist()
+                    
+                    # 1. Extract Config
+                    if 'config.json' not in file_list:
+                        await event.reply("❌ Invalid ZIP: `config.json` missing.")
+                        return
+                    
+                    config_data = json.loads(zf.read('config.json').decode('utf-8'))
+                    
+                    # 2. Extract Session (if exists)
+                    session_found = False
+                    if 'user_session.session' in file_list:
+                        new_session_path = os.path.join(SESSION_DIR, f'{user_id_str}.session')
+                        with open(new_session_path, 'wb') as f:
+                            f.write(zf.read('user_session.session'))
+                        session_found = True
+                    
+                    # 3. Apply Config
+                    config = get_user_config(user_id_str)
+                    config['player_name'] = config_data.get('player_name')
+                    config['chat_id'] = config_data.get('chat_id')
+                    if session_found:
+                        config['session_path'] = new_session_path
+                    
+                    save_configs(force=True)
+                    
+                    msg = f"🎉 **Import Successful!**\nName: `{config['player_name']}`\nChat: `{config['chat_id']}`\n"
+                    
+                    if session_found:
+                        # Attempt to connect immediately
+                        client = await manager.init_user_client(user_id_str, config)
+                        if client:
+                            msg += "\n✅ **Session Restored & Connected!** No login needed. You can start the loop now."
+                        else:
+                            msg += "\n⚠️ Session file imported but failed to connect. You may need to `/start_login`."
+                    else:
+                        msg += "\n⚠️ No session file in ZIP. Please `/start_login`."
+                        
+                    await event.reply(msg)
 
-            new_name = import_data.get('player_name')
-            new_chat_id = import_data.get('chat_id')
+            # Case 2: Legacy JSON Import
+            elif file_ext == '.json':
+                import_data = json.loads(file_bytes.decode('utf-8'))
+                config = get_user_config(user_id_str)
+                config['player_name'] = import_data.get('player_name')
+                config['chat_id'] = import_data.get('chat_id')
+                save_configs(force=True)
+                await event.reply("✅ **Config Imported!** (No session file found). Please `/start_login`.")
             
-            if not new_name or new_chat_id is None:
-                 await event.reply("❌ The JSON file is corrupted or missing `player_name` or `chat_id`.")
-                 return
+            else:
+                await event.reply("❌ Unsupported file format. Please upload a `.zip` or `.json`.")
 
-            config = get_user_config(user_id_str)
-            config['player_name'] = new_name
-            try:
-                config['chat_id'] = int(new_chat_id)
-            except ValueError:
-                await event.reply("❌ Chat ID inside the file is invalid. Cannot import.")
-                return
-
-            save_configs(force=True)
-            
-            reply = f"🎉 **Session Configuration Imported!**\n"
-            reply += f"Player Name set to: `{new_name}`\n"
-            reply += f"Target Chat ID set to: `{config['chat_id']}`\n\n"
-            reply += "Please now run `/start_login` to create your active Telegram session."
-            
-            await event.reply(reply)
-            
         except Exception as e:
-            print(f"Error during session import: {e}")
-            await event.reply(f"❌ An error occurred during import: {e}")
+            print(f"Error during import: {e}")
+            await event.reply(f"❌ Critical Error during import: {e}")
 
     @bot_client.on(events.NewMessage(pattern='/start_login'))
     async def start_login(event):
@@ -864,8 +944,37 @@ async def main():
         await event.answer("Loot statistics have been reset to zero.")
 
     # ==========================================
-    # ===== LOGGING COMMANDS (NEW) =====
+    # ===== LOGGING COMMANDS =====
     # ==========================================
+    
+    # Background Task for Auto Refresh
+    async def run_auto_refresh(msg, is_error_view=False):
+        msg_id = msg.id
+        try:
+            while True:
+                await asyncio.sleep(3) # Refresh every 3 seconds
+                
+                # Check if still active registry
+                if msg_id not in LOG_REFRESH_TASKS:
+                    break
+                    
+                logs = get_log_tail(20, filter_term="error" if is_error_view else None)
+                timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+                new_text = f"**📜 System Logs (Auto-Refresh ON) - {timestamp}:**\n\n```{logs}```"
+                if len(new_text) > 4000: new_text = new_text[:4000] + "..."
+                
+                try:
+                    await msg.edit(new_text, buttons=build_log_keyboard(is_error_view, auto_refresh=True))
+                except MessageNotModifiedError:
+                    pass
+                except Exception as e:
+                    print(f"Log refresh error: {e}")
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if msg_id in LOG_REFRESH_TASKS:
+                del LOG_REFRESH_TASKS[msg_id]
 
     @bot_client.on(events.NewMessage(pattern='/log'))
     async def log_command(event):
@@ -873,23 +982,54 @@ async def main():
         
         logs = get_log_tail(20)
         message = f"**📜 System Logs (Last 20 lines):**\n\n```{logs}```"
-        
         if len(message) > 4000: message = message[:4000] + "...(truncated)"
         
-        await event.reply(message, buttons=build_log_keyboard())
+        await event.reply(message, buttons=build_log_keyboard(auto_refresh=False))
 
-    @bot_client.on(events.CallbackQuery(data=b'log_refresh'))
-    async def log_refresh_callback(event):
+    @bot_client.on(events.CallbackQuery(data=b'log_refresh_manual'))
+    async def log_refresh_manual(event):
+        # Stop auto refresh if manual clicked
+        msg_id = event.message_id
+        if msg_id in LOG_REFRESH_TASKS:
+            LOG_REFRESH_TASKS[msg_id].cancel()
+            del LOG_REFRESH_TASKS[msg_id]
+
         logs = get_log_tail(20)
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        message = f"**📜 System Logs (Last 20 lines) - {timestamp}:**\n\n```{logs}```"
+        message = f"**📜 System Logs (Manual) - {timestamp}:**\n\n```{logs}```"
         
-        if len(message) > 4000: message = message[:4000] + "..."
+        await event.edit(message, buttons=build_log_keyboard(auto_refresh=False))
+
+    @bot_client.on(events.CallbackQuery(data=b'log_toggle_auto'))
+    async def log_toggle_auto(event):
+        msg_id = event.message_id
         
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=False))
+        if msg_id in LOG_REFRESH_TASKS:
+            # Turn OFF
+            LOG_REFRESH_TASKS[msg_id].cancel()
+            del LOG_REFRESH_TASKS[msg_id]
+            await event.answer("Auto-Refresh Stopped")
+            
+            # Update view to Manual
+            logs = get_log_tail(20)
+            timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+            message = f"**📜 System Logs (Manual) - {timestamp}:**\n\n```{logs}```"
+            await event.edit(message, buttons=build_log_keyboard(auto_refresh=False))
+            
+        else:
+            # Turn ON
+            task = asyncio.create_task(run_auto_refresh(event.message))
+            LOG_REFRESH_TASKS[msg_id] = task
+            await event.answer("Auto-Refresh Started")
 
     @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
     async def log_error_callback(event):
+        # Stop auto refresh if switching views
+        msg_id = event.message_id
+        if msg_id in LOG_REFRESH_TASKS:
+            LOG_REFRESH_TASKS[msg_id].cancel()
+            del LOG_REFRESH_TASKS[msg_id]
+
         logs = get_log_tail(20, filter_term="error")
         if not logs or len(logs) < 5:
             logs = get_log_tail(20, filter_term="traceback")
@@ -897,9 +1037,7 @@ async def main():
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n```{logs}```"
         
-        if len(message) > 4000: message = message[:4000] + "..."
-        
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
+        await event.edit(message, buttons=build_log_keyboard(is_error_view=True, auto_refresh=False))
 
     @bot_client.on(events.CallbackQuery(data=b'log_download'))
     async def log_download_callback(event):
@@ -920,7 +1058,7 @@ async def main():
         await event.edit(
             "⚠️ **Are you sure you want to delete the log file?**\nThis cannot be undone.",
             buttons=[
-                [Button.inline("❌ Cancel", data=b'log_refresh')],
+                [Button.inline("❌ Cancel", data=b'log_refresh_manual')],
                 [Button.inline("✅ Yes, Delete", data=b'log_clear_execute')]
             ]
         )
@@ -935,10 +1073,10 @@ async def main():
             
             await event.edit(
                 "**🗑️ Logs have been cleared.**\nStarting fresh...",
-                buttons=build_log_keyboard()
+                buttons=build_log_keyboard(auto_refresh=False)
             )
         except Exception as e:
-            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
+            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard(auto_refresh=False))
 
     print("Client started. Use the commands in a private chat with the bot to begin.")
     
