@@ -34,9 +34,6 @@ LOG_FILE = 'bot_logs.txt'
 SAVE_INTERVAL_SECONDS = 30 
 last_save_time = 0
 
-# Log Refresh Tasks Registry (msg_id -> asyncio.Task)
-LOG_REFRESH_TASKS = {}
-
 # ==========================================================
 # ===== LOGGING SYSTEM =====
 # ==========================================================
@@ -155,13 +152,11 @@ def get_log_tail(lines=20, filter_term=None):
     except Exception as e:
         return f"Error reading logs: {e}"
 
-def build_log_keyboard(is_error_view=False, auto_refresh=False):
+def build_log_keyboard(is_error_view=False):
     """Creates the button layout for logs."""
-    auto_text = "Auto-Refresh: ✅" if auto_refresh else "Auto-Refresh: ❌"
     buttons = [
         [
-            Button.inline("Refresh 🌀", data=b'log_refresh_manual'),
-            Button.inline(auto_text, data=b'log_toggle_auto')
+            Button.inline("Refresh 🌀", data=b'log_refresh_manual')
         ],
         [
              Button.inline("Error 📜" if not is_error_view else "🔙 Back", 
@@ -946,35 +941,6 @@ async def main():
     # ==========================================
     # ===== LOGGING COMMANDS =====
     # ==========================================
-    
-    # Background Task for Auto Refresh
-    async def run_auto_refresh(msg, is_error_view=False):
-        msg_id = msg.id
-        try:
-            while True:
-                await asyncio.sleep(3) # Refresh every 3 seconds
-                
-                # Check if still active registry
-                if msg_id not in LOG_REFRESH_TASKS:
-                    break
-                    
-                logs = get_log_tail(20, filter_term="error" if is_error_view else None)
-                timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-                new_text = f"**📜 System Logs (Auto-Refresh ON) - {timestamp}:**\n\n```{logs}```"
-                if len(new_text) > 4000: new_text = new_text[:4000] + "..."
-                
-                try:
-                    await msg.edit(new_text, buttons=build_log_keyboard(is_error_view, auto_refresh=True))
-                except MessageNotModifiedError:
-                    pass
-                except Exception as e:
-                    print(f"Log refresh error: {e}")
-                    break
-        except asyncio.CancelledError:
-            pass
-        finally:
-            if msg_id in LOG_REFRESH_TASKS:
-                del LOG_REFRESH_TASKS[msg_id]
 
     @bot_client.on(events.NewMessage(pattern='/log'))
     async def log_command(event):
@@ -984,52 +950,18 @@ async def main():
         message = f"**📜 System Logs (Last 20 lines):**\n\n```{logs}```"
         if len(message) > 4000: message = message[:4000] + "...(truncated)"
         
-        await event.reply(message, buttons=build_log_keyboard(auto_refresh=False))
+        await event.reply(message, buttons=build_log_keyboard())
 
     @bot_client.on(events.CallbackQuery(data=b'log_refresh_manual'))
     async def log_refresh_manual(event):
-        # Stop auto refresh if manual clicked
-        msg_id = event.message_id
-        if msg_id in LOG_REFRESH_TASKS:
-            LOG_REFRESH_TASKS[msg_id].cancel()
-            del LOG_REFRESH_TASKS[msg_id]
-
         logs = get_log_tail(20)
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         message = f"**📜 System Logs (Manual) - {timestamp}:**\n\n```{logs}```"
         
-        await event.edit(message, buttons=build_log_keyboard(auto_refresh=False))
-
-    @bot_client.on(events.CallbackQuery(data=b'log_toggle_auto'))
-    async def log_toggle_auto(event):
-        msg_id = event.message_id
-        
-        if msg_id in LOG_REFRESH_TASKS:
-            # Turn OFF
-            LOG_REFRESH_TASKS[msg_id].cancel()
-            del LOG_REFRESH_TASKS[msg_id]
-            await event.answer("Auto-Refresh Stopped")
-            
-            # Update view to Manual
-            logs = get_log_tail(20)
-            timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-            message = f"**📜 System Logs (Manual) - {timestamp}:**\n\n```{logs}```"
-            await event.edit(message, buttons=build_log_keyboard(auto_refresh=False))
-            
-        else:
-            # Turn ON
-            task = asyncio.create_task(run_auto_refresh(event.message))
-            LOG_REFRESH_TASKS[msg_id] = task
-            await event.answer("Auto-Refresh Started")
+        await event.edit(message, buttons=build_log_keyboard())
 
     @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
     async def log_error_callback(event):
-        # Stop auto refresh if switching views
-        msg_id = event.message_id
-        if msg_id in LOG_REFRESH_TASKS:
-            LOG_REFRESH_TASKS[msg_id].cancel()
-            del LOG_REFRESH_TASKS[msg_id]
-
         logs = get_log_tail(20, filter_term="error")
         if not logs or len(logs) < 5:
             logs = get_log_tail(20, filter_term="traceback")
@@ -1037,7 +969,7 @@ async def main():
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         message = f"**⚠️ Error/Traceback Logs (Last 20) - {timestamp}:**\n\n```{logs}```"
         
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=True, auto_refresh=False))
+        await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
 
     @bot_client.on(events.CallbackQuery(data=b'log_download'))
     async def log_download_callback(event):
@@ -1073,10 +1005,10 @@ async def main():
             
             await event.edit(
                 "**🗑️ Logs have been cleared.**\nStarting fresh...",
-                buttons=build_log_keyboard(auto_refresh=False)
+                buttons=build_log_keyboard()
             )
         except Exception as e:
-            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard(auto_refresh=False))
+            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
 
     print("Client started. Use the commands in a private chat with the bot to begin.")
     
