@@ -537,7 +537,7 @@ async def main():
     async def update_command(event):
         if not is_owner(event): return
 
-        await safe_reply(event, text="🔄 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
+        await safe_reply(event, text="🍳 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
 
         try:
             process = subprocess.Popen(
