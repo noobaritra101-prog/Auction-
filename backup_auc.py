@@ -932,7 +932,7 @@ async def main():
             
     # --- Loop Control ---
 
-    @bot_client.on(events.NewMessage(pattern='/start_loop'))
+    @bot_client.on(events.NewMessage(pattern='/start_venture_loop'))
     async def start_loop_command(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
@@ -955,7 +955,7 @@ async def main():
             await safe_reply(event, file=STICKER_GOOD)
         await safe_reply(event, message)
 
-    @bot_client.on(events.NewMessage(pattern='/stop_loop'))
+    @bot_client.on(events.NewMessage(pattern='/stop_venture_loop'))
     async def stop_loop_command(event):
         user_id_str = str(event.sender_id)
         stopped, message = manager.stop_venture_loop(user_id_str)
