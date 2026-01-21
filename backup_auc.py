@@ -676,7 +676,7 @@ async def main():
         
         await safe_reply(event, file=STICKER_HACKER)
         msg = "✅ **Full Backup Exported!**\n"
-        msg += "This ZIP contains your configuration"
+        msg += "📂 This ZIP contains your configuration"
         if include_session:
             msg += " **AND your active Login Session**.\n"
             msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
