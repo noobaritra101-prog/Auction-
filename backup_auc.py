@@ -999,7 +999,7 @@ async def main():
         report += f"**Victories:** `{stats['victories']}`\n"
         report += f"**Defeats:** `{stats['defeats']}`\n"
         report += f"**Total Coins:** `{stats['coins']}`\n"
-        report += f"**Total Gems:** `{stats['gems']}`\n"
+        report += f"**💎 Total Gems:** `{stats['gems']}`\n"
         report += "━━━━━━━━━━━━━━━━\n"
         
         last_updated = stats['last_updated']
