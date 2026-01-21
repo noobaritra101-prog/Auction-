@@ -932,7 +932,7 @@ async def main():
             
     # --- Loop Control ---
 
-    @bot_client.on(events.NewMessage(pattern='/start_venture_loop'))
+    @bot_client.on(events.NewMessage(pattern='/start_loop'))
     async def start_loop_command(event):
         user_id_str = str(event.sender_id)
         config = get_user_config(user_id_str)
@@ -955,14 +955,14 @@ async def main():
             await safe_reply(event, file=STICKER_GOOD)
         await safe_reply(event, message)
 
-    @bot_client.on(events.NewMessage(pattern='/stop_venture_loop'))
+    @bot_client.on(events.NewMessage(pattern='/stop_loop'))
     async def stop_loop_command(event):
         user_id_str = str(event.sender_id)
         stopped, message = manager.stop_venture_loop(user_id_str)
         await safe_reply(event, file=STICKER_GAME_OVER)
         await safe_reply(event, message)
     
-    @bot_client.on(events.NewMessage(pattern='/status_of_all', func=is_owner))
+    @bot_client.on(events.NewMessage(pattern='/stats', func=is_owner))
     async def status_of_all_command(event):
         if not USER_CONFIGS:
             await safe_reply(event, "❌ No users configured yet.")
