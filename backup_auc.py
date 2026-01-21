@@ -16,7 +16,7 @@ from collections import deque
 # ==========================================================
 API_ID = 1747534
 API_HASH = '5a2684512006853f2e48aca9652d83ea'
-BOT_TOKEN = '8230757363:AAEMVebvcLJW6KTbKkqkHwlq3udDe-pPjxQ'
+BOT_TOKEN = '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y'
 OWNER_ID = 5716292610 
 GAME_BOT_ID = 7847266656 
 VENTURE_COMMAND = '/venture'
