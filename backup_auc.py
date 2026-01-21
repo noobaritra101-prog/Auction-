@@ -1,10 +1,10 @@
-from telethon import TelegramClient, events, Button
+from telethon import TelegramClient, events, Button, errors
 import asyncio
 import re
 import os
 import shelve
 import json
-import subprocess  # <--- Added for Git commands
+import subprocess
 from io import BytesIO 
 import datetime 
 import time
@@ -16,7 +16,7 @@ from collections import deque
 # ==========================================================
 API_ID = 1747534
 API_HASH = '5a2684512006853f2e48aca9652d83ea'
-BOT_TOKEN = '8112631728:AAGOvY8znSmfG3-opbo6AWyEdC7Jdish2_Y'
+BOT_TOKEN = '8230757363:AAEMVebvcLJW6KTbKkqkHwlq3udDe-pPjxQ'
 OWNER_ID = 5716292610 
 GAME_BOT_ID = 7847266656 
 VENTURE_COMMAND = '/venture'
@@ -30,7 +30,6 @@ STATS_FILE = os.path.join(SESSION_DIR, 'stats.db')
 LOG_FILE = 'bot_logs.txt'
 
 # --- STICKER CONFIGURATION ---
-# NOTE: If these IDs fail, the bot will just skip the sticker (Crash Proof)
 STICKER_LOADING_1 = "CAADBQADCgADwSQxMQxd6ZP7f4SuAg"
 STICKER_LOADING_2 = "CAADBQADBAADwSQxMYnlHW4Ls8gQAg" # Buffering
 STICKER_WRONG     = "CAADBQADHQADwSQxMazWY2docuTnAg"
@@ -512,7 +511,7 @@ async def main():
     def is_owner(event):
         return event.sender_id == OWNER_ID
 
-    # --- Sticker ID Generator (New) ---
+    # --- Sticker ID Generator ---
 
     @bot_client.on(events.NewMessage(func=lambda e: e.is_private and e.sticker))
     async def get_sticker_id(event):
@@ -526,18 +525,16 @@ async def main():
         )
     
     # ==========================================
-    # ===== UPDATE SYSTEM (NEW) =====
+    # ===== UPDATE SYSTEM =====
     # ==========================================
 
     @bot_client.on(events.NewMessage(pattern='/update'))
     async def update_command(event):
         if not is_owner(event): return
 
-        # 1. Notify user that check is starting
         await safe_reply(event, text="🔄 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
 
         try:
-            # 2. Run 'git pull' command
             process = subprocess.Popen(
                 ['git', 'pull'], 
                 stdout=subprocess.PIPE, 
@@ -548,7 +545,6 @@ async def main():
             output = stdout.decode('utf-8').strip()
             error = stderr.decode('utf-8').strip()
 
-            # 3. Analyze the result
             if "Already up to date" in output:
                 await safe_reply(event, text="✅ **Bot is already up to date.**", file=STICKER_GOOD)
                 return
@@ -557,12 +553,10 @@ async def main():
                  await safe_reply(event, text=f"❌ **Git Pull Failed:**\n\n`{error}`\n\n_Make sure this folder is a valid Git repository._", file=STICKER_WRONG)
                  return
 
-            # 4. If updates were found and pulled successfully
             await safe_reply(event, text=f"✅ **Update Found & Pulled!**\n\n`{output}`\n\n🔄 **Restarting bot to apply changes...**", file=STICKER_HACKER)
             
             save_configs(force=True)
             
-            # 5. Restart the script
             await asyncio.sleep(1) 
             os.execl(sys.executable, sys.executable, *sys.argv)
 
@@ -790,13 +784,16 @@ async def main():
         
         status_emoji = '✅ ON' if new_state else '❌ OFF'
         
-        await event.edit(
-            f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
-            f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses.",
-            buttons=[
-                Button.inline(f"Toggle to {'OFF' if new_state else 'ON'}", data=b'toggle_boss_raid')
-            ]
-        )
+        try:
+            await event.edit(
+                f"**Current Boss Raid Only Mode:** {status_emoji}\n\n"
+                f"When **{status_emoji}**, the bot will ONLY engage monsters that appear to be bosses.",
+                buttons=[
+                    Button.inline(f"Toggle to {'OFF' if new_state else 'ON'}", data=b'toggle_boss_raid')
+                ]
+            )
+        except errors.MessageNotModifiedError:
+            pass
         await event.answer(f"Boss Raid Mode set to {status_emoji}")
     
     # --- Login Handler ---
@@ -958,25 +955,34 @@ async def main():
     async def refresh_loots_callback(event):
         user_id_str = str(event.sender_id)
         report, buttons = await get_loots_report_buttons(user_id_str)
-        await event.edit(report, buttons=buttons)
+        try:
+            await event.edit(report, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
         await event.answer("Loot report refreshed.")
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_confirm'))
     async def reset_loots_confirm_callback(event):
-        await event.edit(
-            "⚠️ **Are you sure you want to reset ALL accumulated loot stats?** This cannot be undone.",
-            buttons=[
-                Button.inline("❌ Cancel", data=b'reset_loots_cancel'),
-                Button.inline("✅ Confirm Reset", data=b'reset_loots_execute')
-            ]
-        )
+        try:
+            await event.edit(
+                "⚠️ **Are you sure you want to reset ALL accumulated loot stats?** This cannot be undone.",
+                buttons=[
+                    Button.inline("❌ Cancel", data=b'reset_loots_cancel'),
+                    Button.inline("✅ Confirm Reset", data=b'reset_loots_execute')
+                ]
+            )
+        except errors.MessageNotModifiedError:
+            pass
         await event.answer("Confirmation required to reset stats.")
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_cancel'))
     async def reset_loots_cancel_callback(event):
         user_id_str = str(event.sender_id)
         report, buttons = await get_loots_report_buttons(user_id_str)
-        await event.edit(report, buttons=buttons)
+        try:
+            await event.edit(report, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
         await event.answer("Loot reset cancelled.")
 
     @bot_client.on(events.CallbackQuery(data=b'reset_loots_execute'))
@@ -990,7 +996,10 @@ async def main():
         save_configs(force=True) 
         
         report, buttons = await get_loots_report_buttons(user_id_str)
-        await event.edit(report, buttons=buttons)
+        try:
+            await event.edit(report, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
         await event.answer("Loot statistics have been reset to zero.")
 
     # ==========================================
@@ -1017,7 +1026,11 @@ async def main():
         
         if len(message) > 4000: message = message[:4000] + "..."
         
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=False))
+        try:
+            await event.edit(message, buttons=build_log_keyboard(is_error_view=False))
+        except errors.MessageNotModifiedError:
+            pass
+        await event.answer("Logs refreshed.")
 
     @bot_client.on(events.CallbackQuery(data=b'log_filter_error'))
     async def log_error_callback(event):
@@ -1030,7 +1043,11 @@ async def main():
         
         if len(message) > 4000: message = message[:4000] + "..."
         
-        await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
+        try:
+            await event.edit(message, buttons=build_log_keyboard(is_error_view=True))
+        except errors.MessageNotModifiedError:
+            pass
+        await event.answer("Filtered for errors.")
 
     @bot_client.on(events.CallbackQuery(data=b'log_download'))
     async def log_download_callback(event):
@@ -1048,13 +1065,16 @@ async def main():
 
     @bot_client.on(events.CallbackQuery(data=b'log_clear_confirm'))
     async def log_clear_confirm(event):
-        await event.edit(
-            "⚠️ **Are you sure you want to delete the log file?**\nThis cannot be undone.",
-            buttons=[
-                [Button.inline("❌ Cancel", data=b'log_refresh')],
-                [Button.inline("✅ Yes, Delete", data=b'log_clear_execute')]
-            ]
-        )
+        try:
+            await event.edit(
+                "⚠️ **Are you sure you want to delete the log file?**\nThis cannot be undone.",
+                buttons=[
+                    [Button.inline("❌ Cancel", data=b'log_refresh')],
+                    [Button.inline("✅ Yes, Delete", data=b'log_clear_execute')]
+                ]
+            )
+        except errors.MessageNotModifiedError:
+            pass
 
     @bot_client.on(events.CallbackQuery(data=b'log_clear_execute'))
     async def log_clear_execute(event):
@@ -1064,12 +1084,18 @@ async def main():
             else:
                 open(LOG_FILE, 'w').close()
             
-            await event.edit(
-                "**🗑️ Logs have been cleared.**\nStarting fresh...",
-                buttons=build_log_keyboard()
-            )
+            try:
+                await event.edit(
+                    "**🗑️ Logs have been cleared.**\nStarting fresh...",
+                    buttons=build_log_keyboard()
+                )
+            except errors.MessageNotModifiedError:
+                pass
         except Exception as e:
-            await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
+            try:
+                await event.edit(f"❌ Error clearing logs: {e}", buttons=build_log_keyboard())
+            except errors.MessageNotModifiedError:
+                pass
 
     print("Client started. Use the commands in a private chat with the bot to begin.")
     
