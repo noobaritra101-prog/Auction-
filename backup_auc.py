@@ -996,7 +996,7 @@ async def main():
             venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
             boss_raid_only = config.get('boss_raid_only', False)
 
-            report += f"\n━━━━━ User ID: `{user_id}` ━━━━━\n"
+            report += f"\n━━━━━ 🪪 User ID: `{user_id}` ━━━━━\n"
             report += f"**Name:** `{config['player_name'] or 'N/A'}`\n"
             report += f"**Chat ID:** `{config['chat_id'] or 'N/A'}`\n"
             report += f"**Login Status:** {'✅ Logged In' if session_active else '❌ Logged Out'}\n"
