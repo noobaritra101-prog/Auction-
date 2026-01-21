@@ -10,6 +10,11 @@ import datetime
 import time
 import sys
 from collections import deque
+import zipfile  # <--- Essential for the new export/import features
+import json
+from io import BytesIO
+import os
+
 
 # ==========================================================
 # ===== CONFIGURATION =====
@@ -601,6 +606,11 @@ async def main():
         reply += "\n\nUse `/status` to check your configuration."
         await safe_reply(event, reply)
 
+    # ==========================================
+    # ===== SESSION BACKUP SYSTEM =====
+    # ==========================================
+
+    # --- EXPORT HANDLER (Creates a ZIP with Config + Session) ---
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
         user_id_str = str(event.sender_id)
@@ -608,75 +618,135 @@ async def main():
 
         if not config['player_name'] and not config['chat_id']:
             await safe_reply(event, file=STICKER_WRONG)
-            await safe_reply(event, "❌ Cannot export. Please set your Player Name and Target Chat ID first using `/set_name` and `/set_chat`.")
+            await safe_reply(event, "❌ Cannot export. Please set your Player Name and Target Chat ID first.")
             return
 
+        # 1. Prepare JSON Configuration
         export_data = {
             'player_name': config.get('player_name'),
             'chat_id': config.get('chat_id')
         }
+        json_content = json.dumps(export_data, indent=4)
         
-        export_json = json.dumps(export_data, indent=4)
-        file_name = f'config_session_{user_id_str}.json'
+        # 2. Locate Session File
+        session_path = config.get('session_path')
         
-        export_file = BytesIO(export_json.encode('utf-8'))
-        export_file.name = file_name
+        # 3. Create ZIP in memory
+        zip_buffer = BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            # Add Config JSON to zip
+            zip_file.writestr('config.json', json_content)
+            
+            # Add Session File to zip (if it exists)
+            include_session = False
+            if session_path and os.path.exists(session_path):
+                # We rename it to a generic name inside the zip for portability
+                zip_file.write(session_path, arcname='user_session.session')
+                include_session = True
         
-        await event.reply('✅ **Session Configuration Exported!** You can use this file with `/sessionimport` on a new bot instance.', file=export_file)
+        zip_buffer.seek(0)
+        zip_buffer.name = f"bot_backup_{user_id_str}.zip"
+        
+        # 4. Send the file
+        await safe_reply(event, file=STICKER_HACKER)
+        msg = "✅ **Full Backup Exported!**\n"
+        msg += "This ZIP contains your configuration"
+        if include_session:
+            msg += " **AND your active Login Session**.\n"
+            msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
+        else:
+            msg += ", but **NO session file** was found (login required on import)."
+            
+        await safe_reply(event, msg, file=zip_buffer)
 
+    # --- IMPORT HANDLER (Restores Config & Session from ZIP/JSON) ---
     @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
     async def import_session(event):
         if not event.is_reply:
             await safe_reply(event, file=STICKER_WRONG)
-            await safe_reply(event, "❌ Please **reply** to the exported JSON file with `/sessionimport` to import your settings.")
+            await safe_reply(event, "❌ Please **reply** to the exported `.zip` or `.json` file with `/sessionimport`.")
             return
 
         replied_message = await event.get_reply_message()
-        
-        if not replied_message or not replied_message.file or replied_message.file.ext != '.json':
+        if not replied_message or not replied_message.file:
             await safe_reply(event, file=STICKER_WRONG)
-            await safe_reply(event, "❌ The replied message must be the exported JSON configuration file.")
+            await safe_reply(event, "❌ The replied message must contain a file.")
             return
-            
+
+        file_ext = replied_message.file.ext
         user_id_str = str(event.sender_id)
+        
+        await safe_reply(event, text="🔄 **Restoring Backup...**", file=STICKER_LOADING_1)
 
         try:
             file_bytes = await replied_message.download_media(bytes)
-            file_content = file_bytes.decode('utf-8')
-            import_data = json.loads(file_content)
-
-            new_name = import_data.get('player_name')
-            new_chat_id = import_data.get('chat_id')
             
-            if not new_name or new_chat_id is None:
-                 await safe_reply(event, file=STICKER_WRONG)
-                 await safe_reply(event, "❌ The JSON file is corrupted or missing `player_name` or `chat_id`.")
-                 return
+            # Case 1: ZIP Import (Config + Session)
+            if file_ext == '.zip':
+                with zipfile.ZipFile(BytesIO(file_bytes)) as zf:
+                    file_list = zf.namelist()
+                    
+                    # 1. Extract Config
+                    if 'config.json' not in file_list:
+                        await safe_reply(event, "❌ Invalid ZIP: `config.json` missing.")
+                        return
+                    
+                    config_data = json.loads(zf.read('config.json').decode('utf-8'))
+                    
+                    # 2. Extract Session (if exists)
+                    session_found = False
+                    new_session_path = None
+                    if 'user_session.session' in file_list:
+                        new_session_path = os.path.join(SESSION_DIR, f'{user_id_str}.session')
+                        with open(new_session_path, 'wb') as f:
+                            f.write(zf.read('user_session.session'))
+                        session_found = True
+                    
+                    # 3. Apply Config to Database
+                    config = get_user_config(user_id_str)
+                    config['player_name'] = config_data.get('player_name')
+                    config['chat_id'] = config_data.get('chat_id')
+                    if session_found:
+                        config['session_path'] = new_session_path
+                    
+                    save_configs(force=True)
+                    
+                    await safe_reply(event, file=STICKER_GOOD)
+                    msg = f"🎉 **Import Successful!**\nName: `{config['player_name']}`\nChat: `{config['chat_id']}`\n"
+                    
+                    if session_found:
+                        # Attempt to connect immediately using the restored session
+                        client = await manager.init_user_client(user_id_str, config)
+                        if client:
+                            msg += "\n✅ **Session Restored & Connected!** No login needed. You can start the loop now."
+                        else:
+                            msg += "\n⚠️ Session file imported but failed to connect. You may need to `/start_login`."
+                    else:
+                        msg += "\n⚠️ No session file in ZIP. Please `/start_login`."
+                        
+                    await safe_reply(event, msg)
 
-            config = get_user_config(user_id_str)
-            config['player_name'] = new_name
-            try:
-                config['chat_id'] = int(new_chat_id)
-            except ValueError:
+            # Case 2: Legacy JSON Import
+            elif file_ext == '.json':
+                import_data = json.loads(file_bytes.decode('utf-8'))
+                config = get_user_config(user_id_str)
+                config['player_name'] = import_data.get('player_name')
+                config['chat_id'] = import_data.get('chat_id')
+                save_configs(force=True)
+                
+                await safe_reply(event, file=STICKER_GOOD)
+                await safe_reply(event, "✅ **Config Imported!** (No session file found). Please `/start_login`.")
+            
+            else:
                 await safe_reply(event, file=STICKER_WRONG)
-                await safe_reply(event, "❌ Chat ID inside the file is invalid. Cannot import.")
-                return
+                await safe_reply(event, "❌ Unsupported file format. Please upload a `.zip` or `.json`.")
 
-            save_configs(force=True)
-            
-            await safe_reply(event, file=STICKER_GOOD)
-            reply = f"🎉 **Session Configuration Imported!**\n"
-            reply += f"Player Name set to: `{new_name}`\n"
-            reply += f"Target Chat ID set to: `{config['chat_id']}`\n\n"
-            reply += "Please now run `/start_login` to create your active Telegram session."
-            
-            await safe_reply(event, reply)
-            
         except Exception as e:
-            print(f"Error during session import: {e}")
+            print(f"Error during import: {e}")
             await safe_reply(event, file=STICKER_WRONG)
-            await safe_reply(event, f"❌ An error occurred during import: {e}")
-
+            await safe_reply(event, f"❌ Critical Error during import: {e}")
+        
+    
     @bot_client.on(events.NewMessage(pattern='/start_login'))
     async def start_login(event):
         user_id_str = str(event.sender_id)
