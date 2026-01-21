@@ -537,7 +537,7 @@ async def main():
     async def update_command(event):
         if not is_owner(event): return
 
-        await safe_reply(event, text="🍳 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
+        await safe_reply(event, text="🔃 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
 
         try:
             process = subprocess.Popen(
@@ -650,7 +650,7 @@ async def main():
         # 4. Send the file
         await safe_reply(event, file=STICKER_HACKER)
         msg = "✅ **Full Backup Exported!**\n"
-        msg += "This ZIP contains your configuration"
+        msg += "📂 This ZIP contains your configuration"
         if include_session:
             msg += " **AND your active Login Session**.\n"
             msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
