@@ -10,11 +10,8 @@ import datetime
 import time
 import sys
 from collections import deque
-import zipfile  # <--- Essential for the new export/import features
-import json
-from io import BytesIO
-import os
-
+import zipfile  
+import shutil
 
 # ==========================================================
 # ===== CONFIGURATION =====
@@ -232,10 +229,14 @@ class UserSessionManager:
         user_id_str = str(user_id)
         session_path = config['session_path']
 
+        if not session_path or not os.path.exists(session_path):
+            print(f"User {user_id_str} session file missing at {session_path}")
+            return None
+
         if user_id_str in self.active_clients:
             client_data = self.active_clients[user_id_str]
             if client_data['client'].is_connected():
-                print(f"User {user_id_str} client is already connected.")
+                # print(f"User {user_id_str} client is already connected.")
                 return client_data['client']
             else:
                 print(f"User {user_id_str} client was disconnected. Reconnecting.")
@@ -251,6 +252,12 @@ class UserSessionManager:
                 await user_client.connect() 
                 
                 if user_client.is_connected():
+                    # Verify it's actually authorized
+                    if not await user_client.is_user_authorized():
+                        print(f"User {user_id_str} session connected but not authorized (invalid/expired).")
+                        await user_client.disconnect()
+                        return None
+
                     await asyncio.sleep(2) 
                     if user_client.is_connected():
                         self.register_game_handlers(user_client, user_id_str)
@@ -261,6 +268,13 @@ class UserSessionManager:
                             'venture_active': False 
                         }
                         print(f"User {user_id_str} client re-initialized and connected on attempt {attempt}.")
+                        
+                        # [FIX] Try to prime the cache with the game bot entity immediately
+                        try:
+                             await user_client.get_entity(GAME_BOT_ID)
+                        except:
+                             pass
+                             
                         return user_client
                 
                 print(f"Connection failed on attempt {attempt}. Retrying in 2 seconds...")
@@ -283,9 +297,14 @@ class UserSessionManager:
             await self._game_router(event, user_id_str, player_name)
 
         chat_id = get_user_config(user_id_str)['chat_id']
-        user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
-        user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
-        print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
+        try:
+            # Ensure chat_id is integer
+            chat_id = int(chat_id)
+            user_client.add_event_handler(handle_game_message, events.NewMessage(from_users=GAME_BOT_ID, chats=chat_id))
+            user_client.add_event_handler(handle_game_message, events.MessageEdited(from_users=GAME_BOT_ID, chats=chat_id))
+            print(f"Game handlers registered for user {user_id_str} in chat {chat_id}.")
+        except Exception as e:
+            print(f"Failed to register handlers for {user_id_str}: {e}")
 
     async def start_venture_loop(self, user_id):
         user_id_str = str(user_id)
@@ -299,8 +318,19 @@ class UserSessionManager:
             client_data['venture_active'] = True
             print(f"User {user_id_str}: Starting venture loop.")
             
-            await client.send_message(GAME_BOT_ID, VENTURE_COMMAND)
-            return True, "Venture automation started. Sent initial `/venture`."
+            # [FIX] Resolve entity explicitly before sending
+            try:
+                # This fetches the entity (access hash) from the server if not in cache
+                game_bot_entity = await client.get_entity(GAME_BOT_ID)
+                await client.send_message(game_bot_entity, VENTURE_COMMAND)
+                return True, "Venture automation started. Sent initial `/venture`."
+            except ValueError:
+                # This happens if the user has NEVER interacted with the bot and it's not in their contacts/dialogs
+                client_data['venture_active'] = False
+                return False, f"❌ **Error:** I cannot find the Game Bot (ID: {GAME_BOT_ID}).\n\nPlease **manually open the chat** with the game bot, type `/venture`, and then try `/start_loop` again."
+            except Exception as e:
+                client_data['venture_active'] = False
+                return False, f"❌ Error starting loop: {e}"
         
         return False, "Venture automation is already active."
 
@@ -375,8 +405,8 @@ class UserSessionManager:
             await self.main_client.send_message(
                 int(user_id_str), 
                 f"🚨 **SECURITY ALERT for {player_name}:**\n"
-                f"The MythArena bot sent a **Verification Request** (`Click below to verify within 3 min:`).\n"
-                f"Automation has been **STOPPED** automatically. Please check your game chat immediately to avoid a timeout penalty."
+                f"The MythArena bot sent a **Verification Request**.\n"
+                f"Automation has been **STOPPED** automatically. Check game chat immediately."
             )
             return
         
@@ -516,58 +546,6 @@ async def main():
     def is_owner(event):
         return event.sender_id == OWNER_ID
 
-    # --- Sticker ID Generator ---
-
-    @bot_client.on(events.NewMessage(func=lambda e: e.is_private and e.sticker))
-    async def get_sticker_id(event):
-        """Helper to get valid File IDs for this specific bot instance."""
-        if not is_owner(event): return
-
-        file_id = event.file.id 
-        await safe_reply(event, 
-            f"🆔 **Sticker File ID:**\n`{file_id}`\n\n"
-            f"Copy this ID and replace the constants at the top of the script to use this sticker."
-        )
-    
-    # ==========================================
-    # ===== UPDATE SYSTEM =====
-    # ==========================================
-
-    @bot_client.on(events.NewMessage(pattern='/update'))
-    async def update_command(event):
-        if not is_owner(event): return
-
-        await safe_reply(event, text="🔃 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
-
-        try:
-            process = subprocess.Popen(
-                ['git', 'pull'], 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE
-            )
-            stdout, stderr = process.communicate()
-            
-            output = stdout.decode('utf-8').strip()
-            error = stderr.decode('utf-8').strip()
-
-            if "Already up to date" in output:
-                await safe_reply(event, text="✅ **Bot is already up to date.**", file=STICKER_GOOD)
-                return
-            
-            if process.returncode != 0:
-                 await safe_reply(event, text=f"❌ **Git Pull Failed:**\n\n`{error}`\n\n_Make sure this folder is a valid Git repository._", file=STICKER_WRONG)
-                 return
-
-            await safe_reply(event, text=f"✅ **Update Found & Pulled!**\n\n`{output}`\n\n🔄 **Restarting bot to apply changes...**", file=STICKER_HACKER)
-            
-            save_configs(force=True)
-            
-            await asyncio.sleep(1) 
-            os.execl(sys.executable, sys.executable, *sys.argv)
-
-        except Exception as e:
-            await safe_reply(event, text=f"❌ **Update Error:** `{e}`", file=STICKER_WRONG)
-
     # --- Config Commands ---
 
     @bot_client.on(events.NewMessage(pattern='/set_name (.*)'))
@@ -606,11 +584,7 @@ async def main():
         reply += "\n\nUse `/status` to check your configuration."
         await safe_reply(event, reply)
 
-    # ==========================================
-    # ===== SESSION BACKUP SYSTEM =====
-    # ==========================================
-
-    # --- EXPORT HANDLER (Creates a ZIP with Config + Session) ---
+    # --- ZIP EXPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
         user_id_str = str(event.sender_id)
@@ -621,36 +595,38 @@ async def main():
             await safe_reply(event, "❌ Cannot export. Please set your Player Name and Target Chat ID first.")
             return
 
-        # 1. Prepare JSON Configuration
+        # Prepare JSON data
         export_data = {
             'player_name': config.get('player_name'),
             'chat_id': config.get('chat_id')
         }
         json_content = json.dumps(export_data, indent=4)
         
-        # 2. Locate Session File
+        # Prepare Session File Path
         session_path = config.get('session_path')
         
-        # 3. Create ZIP in memory
+        # Create ZIP in memory
         zip_buffer = BytesIO()
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-            # Add Config JSON to zip
+            # Add Config JSON
             zip_file.writestr('config.json', json_content)
             
-            # Add Session File to zip (if it exists)
+            # Add Session File if it exists
             include_session = False
             if session_path and os.path.exists(session_path):
-                # We rename it to a generic name inside the zip for portability
+                # We rename it to generic 'session.session' inside the zip or keep original name
+                # Let's keep it generic inside zip for portability
                 zip_file.write(session_path, arcname='user_session.session')
                 include_session = True
+            else:
+                include_session = False
         
         zip_buffer.seek(0)
         zip_buffer.name = f"bot_backup_{user_id_str}.zip"
         
-        # 4. Send the file
         await safe_reply(event, file=STICKER_HACKER)
         msg = "✅ **Full Backup Exported!**\n"
-        msg += "📂 This ZIP contains your configuration"
+        msg += "This ZIP contains your configuration"
         if include_session:
             msg += " **AND your active Login Session**.\n"
             msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
@@ -659,7 +635,7 @@ async def main():
             
         await safe_reply(event, msg, file=zip_buffer)
 
-    # --- IMPORT HANDLER (Restores Config & Session from ZIP/JSON) ---
+    # --- ZIP IMPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionimport', incoming=True))
     async def import_session(event):
         if not event.is_reply:
@@ -702,7 +678,7 @@ async def main():
                             f.write(zf.read('user_session.session'))
                         session_found = True
                     
-                    # 3. Apply Config to Database
+                    # 3. Apply Config
                     config = get_user_config(user_id_str)
                     config['player_name'] = config_data.get('player_name')
                     config['chat_id'] = config_data.get('chat_id')
@@ -715,7 +691,7 @@ async def main():
                     msg = f"🎉 **Import Successful!**\nName: `{config['player_name']}`\nChat: `{config['chat_id']}`\n"
                     
                     if session_found:
-                        # Attempt to connect immediately using the restored session
+                        # Attempt to connect immediately
                         client = await manager.init_user_client(user_id_str, config)
                         if client:
                             msg += "\n✅ **Session Restored & Connected!** No login needed. You can start the loop now."
@@ -745,8 +721,7 @@ async def main():
             print(f"Error during import: {e}")
             await safe_reply(event, file=STICKER_WRONG)
             await safe_reply(event, f"❌ Critical Error during import: {e}")
-        
-    
+
     @bot_client.on(events.NewMessage(pattern='/start_login'))
     async def start_login(event):
         user_id_str = str(event.sender_id)
@@ -785,7 +760,7 @@ async def main():
         venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
         boss_raid_only = config.get('boss_raid_only', False)
         
-        status_text = f"**🔎 User Configuration Status**\n"
+        status_text = f"**User Configuration Status**\n"
         status_text += f"━━━━━━━━━━━━━━━━ \n"
         status_text += f"**Player Name:** `{config['player_name'] or '❌ Not Set'}`\n"
         status_text += f"**Target Chat ID:** `{config['chat_id'] or '❌ Not Set'}`\n"
@@ -962,7 +937,7 @@ async def main():
         await safe_reply(event, file=STICKER_GAME_OVER)
         await safe_reply(event, message)
     
-    @bot_client.on(events.NewMessage(pattern='/stats', func=is_owner))
+    @bot_client.on(events.NewMessage(pattern='/status_of_all', func=is_owner))
     async def status_of_all_command(event):
         if not USER_CONFIGS:
             await safe_reply(event, "❌ No users configured yet.")
@@ -999,7 +974,7 @@ async def main():
         report += f"**Victories:** `{stats['victories']}`\n"
         report += f"**Defeats:** `{stats['defeats']}`\n"
         report += f"**Total Coins:** `{stats['coins']}`\n"
-        report += f"**💎 Total Gems:** `{stats['gems']}`\n"
+        report += f"**Total Gems:** `{stats['gems']}`\n"
         report += "━━━━━━━━━━━━━━━━\n"
         
         last_updated = stats['last_updated']
