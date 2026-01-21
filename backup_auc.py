@@ -678,7 +678,7 @@ async def main():
         msg = "✅ **Full Backup Exported!**\n"
         msg += "📂 This ZIP contains your configuration"
         if include_session:
-            msg += " **AND your active Login Session**.\n"
+            msg += " **AND your active Login Session 📁**.\n"
             msg += "⚠️ **KEEP THIS SAFE!** Anyone with this file can access your Telegram account."
         else:
             msg += ", but **NO session file** was found (login required on import)."
