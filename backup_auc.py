@@ -715,7 +715,7 @@ async def main():
         venture_active = user_id_str in manager.active_clients and manager.active_clients[user_id_str]['venture_active']
         boss_raid_only = config.get('boss_raid_only', False)
         
-        status_text = f"**User Configuration Status**\n"
+        status_text = f"**🔎 User Configuration Status**\n"
         status_text += f"━━━━━━━━━━━━━━━━ \n"
         status_text += f"**Player Name:** `{config['player_name'] or '❌ Not Set'}`\n"
         status_text += f"**Target Chat ID:** `{config['chat_id'] or '❌ Not Set'}`\n"
