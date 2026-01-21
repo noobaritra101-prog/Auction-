@@ -584,6 +584,50 @@ async def main():
         reply += "\n\nUse `/status` to check your configuration."
         await safe_reply(event, reply)
 
+    # ==========================================
+    # ===== UPDATE SYSTEM (RESTORED) =====
+    # ==========================================
+
+    @bot_client.on(events.NewMessage(pattern='/update'))
+    async def update_command(event):
+        if not is_owner(event): return
+
+        # 1. Notify user that check is starting
+        await safe_reply(event, text="🔄 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
+
+        try:
+            # 2. Run 'git pull' command
+            process = subprocess.Popen(
+                ['git', 'pull'], 
+                stdout=subprocess.PIPE, 
+                stderr=subprocess.PIPE
+            )
+            stdout, stderr = process.communicate()
+            
+            output = stdout.decode('utf-8').strip()
+            error = stderr.decode('utf-8').strip()
+
+            # 3. Analyze the result
+            if "Already up to date" in output:
+                await safe_reply(event, text="✅ **Bot is already up to date.**", file=STICKER_GOOD)
+                return
+            
+            if process.returncode != 0:
+                 await safe_reply(event, text=f"❌ **Git Pull Failed:**\n\n`{error}`\n\n_Make sure this folder is a valid Git repository._", file=STICKER_WRONG)
+                 return
+
+            # 4. If updates were found and pulled successfully
+            await safe_reply(event, text=f"✅ **Update Found & Pulled!**\n\n`{output}`\n\n🔄 **Restarting bot to apply changes...**", file=STICKER_HACKER)
+            
+            save_configs(force=True)
+            
+            # 5. Restart the script
+            await asyncio.sleep(1) 
+            os.execl(sys.executable, sys.executable, *sys.argv)
+
+        except Exception as e:
+            await safe_reply(event, text=f"❌ **Update Error:** `{e}`", file=STICKER_WRONG)
+
     # --- ZIP EXPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
     async def export_session(event):
