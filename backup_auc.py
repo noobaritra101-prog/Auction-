@@ -105,7 +105,7 @@ async def safe_reply(event, text=None, file=None, buttons=None):
             await event.reply(text, buttons=buttons)
             
         else:
-            # --- NORMAL MODE (Attached) ---
+            # --- NORMAL MODE (Attached or Text Only) ---
             if file:
                 await event.reply(text, file=file, buttons=buttons)
             else:
@@ -585,18 +585,18 @@ async def main():
         await safe_reply(event, reply)
 
     # ==========================================
-    # ===== UPDATE SYSTEM (RESTORED) =====
+    # ===== UPDATE SYSTEM (TEXT ONLY) =====
     # ==========================================
 
     @bot_client.on(events.NewMessage(pattern='/update'))
     async def update_command(event):
         if not is_owner(event): return
 
-        # 1. Notify user that check is starting
-        await safe_reply(event, text="🔄 **Checking for updates from GitHub...**", file=STICKER_LOADING_1)
+        # 1. Notify user (Text only)
+        await safe_reply(event, text="🔄 **Checking for updates from GitHub...**")
 
         try:
-            # 2. Run 'git pull' command
+            # 2. Run 'git pull'
             process = subprocess.Popen(
                 ['git', 'pull'], 
                 stdout=subprocess.PIPE, 
@@ -607,26 +607,32 @@ async def main():
             output = stdout.decode('utf-8').strip()
             error = stderr.decode('utf-8').strip()
 
-            # 3. Analyze the result
+            # 3. Analyze result
             if "Already up to date" in output:
-                await safe_reply(event, text="✅ **Bot is already up to date.**", file=STICKER_GOOD)
+                await safe_reply(event, text="✅ **Bot is already up to date.**")
                 return
             
             if process.returncode != 0:
-                 await safe_reply(event, text=f"❌ **Git Pull Failed:**\n\n`{error}`\n\n_Make sure this folder is a valid Git repository._", file=STICKER_WRONG)
+                 await safe_reply(event, text=f"❌ **Git Pull Failed:**\n\n`{error}`\n\n_Make sure this folder is a valid Git repository._")
                  return
 
-            # 4. If updates were found and pulled successfully
-            await safe_reply(event, text=f"✅ **Update Found & Pulled!**\n\n`{output}`\n\n🔄 **Restarting bot to apply changes...**", file=STICKER_HACKER)
+            # 4. Success message (Text only, matching user format)
+            success_msg = (
+                f"✅ **Update Found & Pulled!**\n\n"
+                f"`{output}`\n\n"
+                f"🔄 **Restarting bot to apply changes...**"
+            )
+            
+            await safe_reply(event, text=success_msg)
             
             save_configs(force=True)
             
-            # 5. Restart the script
+            # 5. Restart
             await asyncio.sleep(1) 
             os.execl(sys.executable, sys.executable, *sys.argv)
 
         except Exception as e:
-            await safe_reply(event, text=f"❌ **Update Error:** `{e}`", file=STICKER_WRONG)
+            await safe_reply(event, text=f"❌ **Update Error:** `{e}`")
 
     # --- ZIP EXPORT HANDLER ---
     @bot_client.on(events.NewMessage(pattern='/sessionexport'))
