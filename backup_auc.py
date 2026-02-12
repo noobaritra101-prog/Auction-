@@ -1100,7 +1100,20 @@ async def main():
     # ==========================================
     # ===== LOGGING COMMANDS =====
     # ==========================================
+    # --- STICKER ID GRABBER ---
+    @bot_client.on(events.NewMessage(func=lambda e: e.sticker))
+    async def get_sticker_id(event):
+        # Only allow the owner to use this
+        if not is_owner(event): return
 
+        file_id = event.file.id
+        
+        # Use a monospaced code block so it's easy to copy
+        await safe_reply(event, f"🆔 **Sticker ID:**\n`{file_id}`")
+        
+        # Print to console as well
+        print(f"Sticker ID detected: {file_id}")
+        
     @bot_client.on(events.NewMessage(pattern='/log'))
     async def log_command(event):
         if not is_owner(event): return 
