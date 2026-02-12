@@ -1109,7 +1109,7 @@ async def main():
         file_id = event.file.id
         
         # Use a monospaced code block so it's easy to copy
-        await safe_reply(event, f"🆔 **Sticker ID:**\n`{file_id}`")
+        await safe_reply(event, f"🆔🪼 **Sticker ID:**\n`{file_id}`")
         
         # Print to console as well
         print(f"Sticker ID detected: {file_id}")
