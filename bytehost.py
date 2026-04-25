@@ -22,7 +22,8 @@ ADMIN_IDS = [5716292610]
 # 🚨 CLOUD BACKUP CHANNEL 🚨
 BACKUP_CHANNEL_ID = "@main_group_for_backup"
 
-app = Client("ByteHostBot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+# Initialize Client in-memory for faster volatile operations
+app = Client("ByteHostBot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
 
 # SYSTEM & RUN STATE TRACKING
 BOT_START_TIME = time.time()
@@ -32,7 +33,7 @@ EDIT_STATES = {}
 BASE_DIR = "./projects"
 MAINTENANCE_MODE = False
 
-psutil.cpu_percent(interval=None)
+psutil.cpu_percent(interval=None) # Start async CPU monitoring
 
 # --- BACKUP CONFIGURATION ---
 BACKUP_INTERVAL_MINS = 40
@@ -44,7 +45,7 @@ if os.path.exists("backup_config.json"):
     except Exception: pass
 
 # ==========================================
-# 0. COLLABORATION & STATE MANAGERS
+# 0. FAST COLLABORATION & STATE MANAGERS
 # ==========================================
 def get_collabs():
     if os.path.exists("collabs.json"):
@@ -130,7 +131,7 @@ async def maintenance_check_cb(client: Client, callback: CallbackQuery):
         raise StopPropagation
 
 # ==========================================
-# 2. HELPER FUNCTIONS & AI ENGINE
+# 2. HELPER FUNCTIONS & FAST AI ENGINE
 # ==========================================
 def safe_text(text):
     if text is None: return ""
@@ -163,14 +164,11 @@ def format_uptime(seconds):
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
+# O(1) Fast dictionary lookup for file icons
 def get_file_icon(filename):
     ext = filename.lower().split('.')[-1] if '.' in filename else ""
-    if filename.endswith(".py"): return "🐍"
-    if filename.endswith(".log"): return "📜"
-    if filename.endswith(".env"): return "🔑"
-    if ext in ["json", "yaml", "yml"]: return "⚙️"
-    if ext in ["zip", "rar", "tar", "gz"]: return "🗜️"
-    return "📄"
+    icons = {'py': '🐍', 'txt': '📄', 'log': '📜', 'env': '🔑', 'json': '⚙️', 'yaml': '⚙️', 'yml': '⚙️', 'zip': '🗜️', 'rar': '🗜️', 'tar': '🗜️', 'gz': '🗜️'}
+    return icons.get(ext, '📄')
 
 def get_maintenance_text():
     status_icon = "🟢 Eɴᴀʙʟᴇᴅ" if MAINTENANCE_MODE else "🔴 Dɪsᴀʙʟᴇᴅ"
@@ -213,23 +211,25 @@ async def generate_dashboard_text(client: Client, view="system"):
     content = ""
     
     if view == "files":
-        content += "📂 **Nᴇᴛᴡᴏʀᴋ Fɪʟᴇ Aʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ**\n━━━━━━━━━━━━━━━━━━\n"
-        users = db.get_all_users()
-        if not users: content += "*(No active projects)*\n\n"
-        else:
+        def _get_files_content():
+            text = "📂 **Nᴇᴛᴡᴏʀᴋ Fɪʟᴇ Aʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ**\n━━━━━━━━━━━━━━━━━━\n"
+            users = db.get_all_users()
+            if not users: return text + "*(No active projects)*\n\n"
             for u_id in users:
                 user_dir = get_user_dir(u_id)
                 if not os.path.exists(user_dir): continue
                 projects = [f for f in os.listdir(user_dir) if os.path.isdir(os.path.join(user_dir, f))]
                 if not projects: continue
-                content += f"👤 [User {u_id}](tg://user?id={u_id})\n"
+                text += f"👤 [User {u_id}](tg://user?id={u_id})\n"
                 for proj in projects:
-                    content += f" ├── 📂 {proj}/\n"
+                    text += f" ├── 📂 {proj}/\n"
                     files = [f for f in os.listdir(os.path.join(user_dir, proj)) if f.endswith('.py')]
                     for file in files:
                         status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else "⚪"
-                        content += f" │   └── {status} {file}\n"
-        content += "\n"
+                        text += f" │   └── {status} {file}\n"
+            return text + "\n"
+        
+        content = await asyncio.to_thread(_get_files_content)
 
     elif view == "system":
         active_deployments = len([k for k, p in ACTIVE_PROCESSES.items() if p.returncode is None])
@@ -263,8 +263,12 @@ async def restore_system(client):
             if full_msg.document and full_msg.document.file_name == "system_backup.zip":
                 if msg: await msg.edit_text("📥 **Rᴇsᴛᴏʀɪɴɢ Bʏᴛᴇ Hᴏsᴛ Sʏsᴛᴇᴍ...**")
                 file_path = await client.download_media(full_msg.document)
-                with zipfile.ZipFile(file_path, 'r') as zip_ref: zip_ref.extractall(".")
-                os.remove(file_path)
+                
+                def _extract():
+                    with zipfile.ZipFile(file_path, 'r') as zip_ref: zip_ref.extractall(".")
+                    os.remove(file_path)
+                await asyncio.to_thread(_extract)
+                
                 if msg: await msg.edit_text("✅ **Rᴇsᴛᴏʀᴇ Cᴏᴍᴘʟᴇᴛᴇ!**")
                 return
         if msg: await msg.edit_text("ℹ️ Nᴏ ʙᴀᴄᴋᴜᴘ ғᴏᴜɴᴅ. Sᴛᴀʀᴛɪɴɢ ғʀᴇsʜ.")
@@ -301,7 +305,7 @@ async def perform_backup(client, status_msg=None):
 async def auto_backup_loop(client):
     global LAST_BACKUP_TIME
     while True:
-        await asyncio.sleep(60) # Evaluate every 60 seconds
+        await asyncio.sleep(60) 
         if time.time() - LAST_BACKUP_TIME >= BACKUP_INTERVAL_MINS * 60:
             await perform_backup(client)
 
@@ -442,7 +446,7 @@ async def resume_active_processes(client):
             
             await start_process(client, owner_id, owner_id, rel_path)
             db.set_active_project(owner_id, prev_active)
-            await asyncio.sleep(1) 
+            await asyncio.sleep(0.5) 
         except Exception as e:
             print(f"⚠️ Failed to resume {script_path}: {e}")
 
@@ -1011,10 +1015,12 @@ async def export_project(client: Client, message: Message):
     zip_path = f"{proj_name}.zip"
     msg = await message.reply_text("⏳ Cʀᴇᴀᴛɪɴɢ ZIP...")
     
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        for root, _, files in os.walk(project_dir):
-            if 'venv' in root or '__pycache__' in root or '.git' in root: continue
-            for file in files: zipf.write(os.path.join(root, file), os.path.relpath(os.path.join(root, file), project_dir))
+    def _export_zip():
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for root, _, files in os.walk(project_dir):
+                if 'venv' in root or '__pycache__' in root or '.git' in root: continue
+                for file in files: zipf.write(os.path.join(root, file), os.path.relpath(os.path.join(root, file), project_dir))
+    await asyncio.to_thread(_export_zip)
             
     await msg.edit_text("📤 Uᴘʟᴏᴀᴅɪɴɢ...")
     await message.reply_document(document=zip_path, caption=f"📦 **Exᴘᴏʀᴛᴇᴅ:** `{proj_name}`")
@@ -1092,8 +1098,16 @@ async def install_requirements(client: Client, message: Message):
 async def myfiles_cmd(client: Client, message: Message):
     active_proj_str = db.get_active_project(message.from_user.id)
     if not active_proj_str: return await message.reply_text("❌ Pʟᴇᴀsᴇ sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴊᴇᴄᴛ ғɪʀsᴛ.")
-    mock_cb = type('obj', (object,), {'message': message, 'data': f"fm_.", 'from_user': type('usr', (object,), {'id': message.from_user.id})})
-    await handle_callbacks(client, mock_cb)
+    
+    bot_msg = await message.reply_text("⏳ Lᴏᴀᴅɪɴɢ Exᴘʟᴏʀᴇʀ...")
+    class MockCallback:
+        def __init__(self, msg, usr):
+            self.message = msg
+            self.data = "fm_."
+            self.from_user = usr
+        async def answer(self, *args, **kwargs): pass
+        
+    await handle_callbacks(client, MockCallback(bot_msg, message.from_user))
 
 @app.on_message(filters.command("tree"))
 async def tree_cmd(client: Client, message: Message):
@@ -1119,8 +1133,10 @@ async def handle_file_upload(client: Client, message: Message):
     msg = await message.reply_text("📥 Dᴏᴡɴʟᴏᴀᴅɪɴɢ...")
     await message.download(path)
     if path.endswith(".zip"):
-        with zipfile.ZipFile(path, 'r') as z: z.extractall(os.path.dirname(path))
-        os.remove(path)
+        def _extract():
+            with zipfile.ZipFile(path, 'r') as z: z.extractall(os.path.dirname(path))
+            os.remove(path)
+        await asyncio.to_thread(_extract)
         
     log_collab_event(owner_id, proj_name, user_id, f"Uploaded file: {message.document.file_name}")
     await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ: `{proj_name}`")
