@@ -9,7 +9,7 @@ commands:
   package: ""
   build:
     - "pip install -r requirements.txt"
-  start: "python3 backup_auc.py"
+  start: "python3 bytehost.py"
 
 repository:
   branch: "main"
