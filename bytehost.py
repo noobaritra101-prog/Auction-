@@ -9,6 +9,7 @@ import json
 import psutil
 import platform
 import ast
+import uuid
 from pyrogram import Client, filters, idle, StopPropagation
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
 import db
@@ -17,7 +18,7 @@ import db
 API_ID = "26759620"        
 API_HASH = "e5c2cfff7011b7fee949ed8293bafde8"    
 BOT_TOKEN = "8711300190:AAFJDUtVRfFK6kLeJ6pLA820Oz_1Oa4XuQw" 
-ADMIN_IDS = [5716292610]       
+ADMIN_IDS = [5716292610]        
 
 # 🚨 CLOUD BACKUP CHANNEL 🚨
 BACKUP_CHANNEL_ID = "@main_group_for_backup"
@@ -30,6 +31,9 @@ BOT_START_TIME = time.time()
 ACTIVE_PROCESSES = {} 
 RUNNING_SCRIPTS = {} 
 EDIT_STATES = {} 
+RENAME_STATES = {} 
+VIEW_STATES = {}
+PENDING_INVITES = {}
 BASE_DIR = "./projects"
 MAINTENANCE_MODE = False
 
@@ -67,11 +71,12 @@ def get_user_dir(user_id): return os.path.join(BASE_DIR, f"user_{user_id}")
 def get_project_dir(owner_id, project_name): return os.path.join(get_user_dir(owner_id), project_name)
 
 def log_collab_event(owner_id, proj_name, action_user, action_desc):
-    if int(owner_id) == int(action_user): return 
     log_path = os.path.join(get_project_dir(owner_id, proj_name), "collab_audit.log")
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-        with open(log_path, "a", encoding="utf-8") as f: f.write(f"[{timestamp}] User {action_user}: {action_desc}\n")
+        role = "Owner" if int(owner_id) == int(action_user) else "Collaborator"
+        with open(log_path, "a", encoding="utf-8") as f: 
+            f.write(f"[{timestamp}] {role} {action_user}: {action_desc}\n")
     except Exception: pass
 
 def save_running_state():
@@ -88,7 +93,7 @@ def load_running_state():
     return {}
 
 # ==========================================
-# 1. MIDDLEWARE (MAINTENANCE & EDITOR)
+# 1. MIDDLEWARE (MAINTENANCE & TEXT EDITOR)
 # ==========================================
 @app.on_message(group=-2)
 async def maintenance_check_msg(client: Client, message: Message):
@@ -99,8 +104,9 @@ async def maintenance_check_msg(client: Client, message: Message):
         raise StopPropagation
 
 @app.on_message(filters.text & filters.private, group=-1)
-async def handle_file_editing(client: Client, message: Message):
+async def handle_text_states(client: Client, message: Message):
     user_id = message.from_user.id
+    
     if user_id in EDIT_STATES:
         if message.text.startswith("/"):
             if message.text.strip().lower() == "/cancel":
@@ -121,6 +127,39 @@ async def handle_file_editing(client: Client, message: Message):
             await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
             
         del EDIT_STATES[user_id]
+        raise StopPropagation
+
+    elif user_id in RENAME_STATES:
+        if message.text.startswith("/"):
+            if message.text.strip().lower() == "/cancel":
+                del RENAME_STATES[user_id]
+                await message.reply_text("🚫 **Rᴇɴᴀᴍᴇ Cᴀɴᴄᴇʟᴇᴅ.**")
+                raise StopPropagation
+            else:
+                del RENAME_STATES[user_id]
+                await message.reply_text("🚫 **Rᴇɴᴀᴍᴇ ᴀʙᴏʀᴛᴇᴅ ᴅᴜᴇ ᴛᴏ ᴄᴏᴍᴍᴀɴᴅ ᴇxᴇᴄᴜᴛɪᴏɴ.**")
+                return
+        
+        state = RENAME_STATES.pop(user_id)
+        old_path = state["path"]
+        new_name = message.text.strip()
+        
+        if "/" in new_name or "\\" in new_name or ".." in new_name:
+            await message.reply_text("❌ **Iɴᴠᴀʟɪᴅ ғɪʟᴇ ɴᴀᴍᴇ.**")
+            raise StopPropagation
+            
+        new_path = os.path.join(os.path.dirname(old_path), new_name)
+        if os.path.exists(new_path):
+            await message.reply_text("❌ **Fɪʟᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs!**")
+            raise StopPropagation
+            
+        try:
+            os.rename(old_path, new_path)
+            log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
+            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄᴄᴇssғᴜʟʟʏ!**")
+        except Exception as e:
+            await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
+            
         raise StopPropagation
 
 @app.on_callback_query(group=-1)
@@ -164,10 +203,9 @@ def format_uptime(seconds):
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
-# O(1) Fast dictionary lookup for file icons
 def get_file_icon(filename):
     ext = filename.lower().split('.')[-1] if '.' in filename else ""
-    icons = {'py': '🐍', 'txt': '📄', 'log': '📜', 'env': '🔑', 'json': '⚙️', 'yaml': '⚙️', 'yml': '⚙️', 'zip': '🗜️', 'rar': '🗜️', 'tar': '🗜️', 'gz': '🗜️'}
+    icons = {'py': '🐍', 'txt': '📄', 'log': '📜', 'env': '🔑', 'json': '⚙️', 'yaml': '⚙️', 'yml': '⚙️', 'zip': '🗜️'}
     return icons.get(ext, '📄')
 
 def get_maintenance_text():
@@ -248,6 +286,33 @@ async def generate_dashboard_text(client: Client, view="system"):
             f"☁️ **Aᴜᴛᴏ-Bᴀᴄᴋᴜᴘ** → Eᴠᴇʀʏ {BACKUP_INTERVAL_MINS} Mɪɴs\n"
         )
     return safe_text(header + content)
+
+async def render_view_page(msg_or_cb, user_id):
+    state = VIEW_STATES.get(user_id)
+    if not state: 
+        if isinstance(msg_or_cb, CallbackQuery): await msg_or_cb.answer("Session expired.", show_alert=True)
+        return
+        
+    page = state["page"]
+    chunks = state["chunks"]
+    rel_path = state["rel_path"]
+    
+    text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n```python\n{safe_text(chunks[page])}\n```"
+    
+    kb = []
+    nav_row = []
+    if page > 0: nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data="view_prev"))
+    if page < len(chunks) - 1: nav_row.append(InlineKeyboardButton("Next ➡️", callback_data="view_next"))
+    if nav_row: kb.append(nav_row)
+    kb.append([InlineKeyboardButton("❌ Close Viewer", callback_data="view_close")])
+    
+    if isinstance(msg_or_cb, CallbackQuery):
+        if msg_or_cb.message.text:
+            await msg_or_cb.message.edit_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await msg_or_cb.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+    else:
+        await msg_or_cb.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
 
 # ==========================================
 # 3. ☁️ TELEGRAM CLOUD RESTORE & BACKUP
@@ -520,6 +585,50 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
     elif data == "maint_close" and user_id in ADMIN_IDS:
         await callback.message.delete()
 
+    # COLLAB INVITES ACCEPT/REJECT
+    elif data.startswith("collab_acc_") or data.startswith("collab_rej_"):
+        invite_id = data.split("_")[2]
+        if invite_id not in PENDING_INVITES:
+            return await callback.answer("❌ Invite expired or invalid.", show_alert=True)
+            
+        invite = PENDING_INVITES[invite_id]
+        if invite["collab_id"] != user_id:
+            return await callback.answer("❌ This invite is not for you.", show_alert=True)
+            
+        owner_id = invite["owner_id"]
+        proj_name = invite["proj_name"]
+        
+        if data.startswith("collab_acc_"):
+            collabs = get_collabs()
+            key = f"{owner_id}:{proj_name}"
+            if key not in collabs: collabs[key] = []
+            if user_id not in collabs[key]: collabs[key].append(user_id)
+            save_collabs(collabs)
+            await callback.message.edit_text(f"✅ You accepted the invite! You are now a collaborator on `{proj_name}`.")
+            try: await client.send_message(owner_id, f"✅ User `{user_id}` accepted your invite to `{proj_name}`.")
+            except: pass
+        else:
+            await callback.message.edit_text(f"❌ You rejected the invite for `{proj_name}`.")
+            try: await client.send_message(owner_id, f"❌ User `{user_id}` rejected your invite to `{proj_name}`.")
+            except: pass
+        del PENDING_INVITES[invite_id]
+
+    # COLLAB INFO MODAL
+    elif data == "collab_info":
+        active_proj_str = db.get_active_project(user_id)
+        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.", show_alert=True)
+        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+        collabs = get_collabs()
+        collab_users = collabs.get(f"{owner_id}:{proj_name}", [])
+        
+        text = f"👥 **Cᴏʟʟᴀʙ Iɴғᴏ:** `{proj_name}`\n👑 **Oᴡɴᴇʀ:** `{owner_id}`\n\n**Cᴏʟʟᴀʙᴏʀᴀᴛᴏʀs:**\n"
+        if collab_users:
+            for cu in collab_users: text += f" ├─ `{cu}`\n"
+        else: text += "*(None)*"
+        
+        await callback.message.reply_text(text)
+        await callback.answer()
+
     # MENUS
     elif data == "menu_main": await send_main_menu(callback)
     elif data == "menu_projects": await render_projects(client, callback.message, user_id, True)
@@ -546,8 +655,10 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             if not is_dir and f"{owner_id}:{proj_name}:{item_rel}" in ACTIVE_PROCESSES: icon = "🟢 " + icon
             keyboard.append([InlineKeyboardButton(f"{icon} {item}", callback_data=f"{'fm' if is_dir else 'fl'}_{item_rel}"[:64])])
                 
-        if rel_path == ".": keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data="fm_mkdir_.")])
-        else: keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data=f"fm_mkdir_{rel_path}"[:64])])
+        if rel_path == ".": 
+            keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data="fm_mkdir_."), InlineKeyboardButton("👥 Cᴏʟʟᴀʙ Iɴғᴏ", callback_data="collab_info")])
+        else: 
+            keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data=f"fm_mkdir_{rel_path}"[:64])])
             
         if rel_path != ".":
             parent = os.path.dirname(rel_path) or "."
@@ -573,14 +684,20 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         else:
             keyboard.append([InlineKeyboardButton("▶️ Rᴜɴ Fɪʟᴇ", callback_data=f"run_file_{rel_path}"[:64])])
             
-        keyboard.extend([
-            [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("✏️ Edit", callback_data=f"editfl_{rel_path}"[:64])],
-            [InlineKeyboardButton("🗑 Dᴇʟᴇᴛᴇ", callback_data=f"delfl_{rel_path}"[:64]), InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64])], 
-            [InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
-        ])
+        if rel_path == "collab_audit.log" and owner_id != user_id:
+            keyboard.extend([
+                [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64])],
+                [InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
+            ])
+        else:
+            keyboard.extend([
+                [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("✏️ Edit", callback_data=f"editfl_{rel_path}"[:64])],
+                [InlineKeyboardButton("🏷 Rename", callback_data=f"rnfl_{rel_path}"[:64]), InlineKeyboardButton("🗑 Dᴇʟᴇᴛᴇ", callback_data=f"delfl_{rel_path}"[:64])], 
+                [InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64]), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
+            ])
         await callback.message.edit_text(f"📄 **Fɪʟᴇ:** `{rel_path}`\n\nCʜᴏᴏsᴇ ᴀɴ ᴀᴄᴛɪᴏɴ ʙᴇʟᴏᴡ:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-    # FILE VIEWER & EDITOR
+    # FILE VIEWER & EDITOR (With Pagination)
     elif data.startswith("viewfl_"):
         rel_path = data.split("viewfl_")[1]
         active_proj_str = db.get_active_project(user_id)
@@ -590,18 +707,40 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         if not os.path.exists(filepath): return await callback.answer("File not found.", show_alert=True)
         with open(filepath, "r", encoding="utf-8") as f: content = f.read()
         
-        if len(content) > 3800: content = content[:3800] + "\n...[TRUNCATED]"
         if not content.strip(): content = "(Empty File)"
-            
-        await callback.message.reply_text(f"📖 **{rel_path}**\n```python\n{safe_text(content)}\n```")
+        
+        chunks = [content[i:i+3500] for i in range(0, len(content), 3500)]
+        VIEW_STATES[user_id] = {
+            "rel_path": rel_path,
+            "chunks": chunks,
+            "page": 0
+        }
+        await render_view_page(callback, user_id)
         await callback.answer()
+
+    elif data in ["view_prev", "view_next", "view_close"]:
+        state = VIEW_STATES.get(user_id)
+        if not state: return await callback.answer("Session expired.", show_alert=True)
+        if data == "view_close":
+            del VIEW_STATES[user_id]
+            return await callback.message.delete()
+        
+        if data == "view_prev" and state["page"] > 0:
+            state["page"] -= 1
+        elif data == "view_next" and state["page"] < len(state["chunks"]) - 1:
+            state["page"] += 1
+            
+        await render_view_page(callback, user_id)
 
     elif data.startswith("editfl_"):
         rel_path = data.split("editfl_")[1]
         active_proj_str = db.get_active_project(user_id)
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         
+        if rel_path == "collab_audit.log" and owner_id != user_id:
+            return await callback.answer("❌ Cᴀɴɴᴏᴛ ᴇᴅɪᴛ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
+            
+        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         if not os.path.exists(filepath): return await callback.answer("File not found.", show_alert=True)
             
         EDIT_STATES[user_id] = {"path": filepath, "rel_path": rel_path, "owner_id": owner_id, "proj_name": proj_name}
@@ -611,6 +750,24 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             "Sᴇɴᴅ ᴛʜᴇ **ɴᴇᴡ ᴄᴏᴅᴇ/ᴄᴏɴᴛᴇɴᴛ** ғᴏʀ ᴛʜɪs ғɪʟᴇ ʜᴇʀᴇ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ.\n"
             "*(Nᴏᴛᴇ: Tʜɪs ᴡɪʟʟ ᴏᴠᴇʀᴡʀɪᴛᴇ ᴛʜᴇ ᴇɴᴛɪʀᴇ ғɪʟᴇ)*\n\n"
             "Sᴇɴᴅ `/cancel` ᴛᴏ ᴀʙᴏʀᴛ ᴇᴅɪᴛɪɴɢ."
+        )
+        await callback.answer()
+
+    elif data.startswith("rnfl_"):
+        rel_path = data.split("rnfl_")[1]
+        active_proj_str = db.get_active_project(user_id)
+        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+        
+        if rel_path == "collab_audit.log" and owner_id != user_id:
+            return await callback.answer("❌ Cᴀɴɴᴏᴛ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
+            
+        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
+        RENAME_STATES[user_id] = {"path": filepath, "rel_path": rel_path, "owner_id": owner_id, "proj_name": proj_name}
+        
+        await callback.message.reply_text(
+            f"🏷 **Rᴇɴᴀᴍɪɴɢ:** `{rel_path}`\n\n"
+            "Sᴇɴᴅ ᴛʜᴇ **ɴᴇᴡ ɴᴀᴍᴇ** ғᴏʀ ᴛʜɪs ғɪʟᴇ ʜᴇʀᴇ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ.\n"
+            "Sᴇɴᴅ `/cancel` ᴛᴏ ᴀʙᴏʀᴛ."
         )
         await callback.answer()
 
@@ -658,6 +815,10 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         rel_path = data.split("delfl_")[1]
         active_proj_str = db.get_active_project(user_id)
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+        
+        if rel_path == "collab_audit.log" and owner_id != user_id:
+            return await callback.answer("❌ Oɴʟʏ ᴛʜᴇ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴛʜɪs.", show_alert=True)
+            
         filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         if os.path.exists(filepath):
             os.remove(filepath)
@@ -735,9 +896,11 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             "4️⃣ `/input [text]` : Sᴇɴᴅ ᴅᴀᴛᴀ ᴛᴏ ᴄᴏɴsᴏʟᴇ.\n"
             "5️⃣ `/rename [old] [new]` : Rᴇɴᴀᴍᴇ ғɪʟᴇ.\n"
             "6️⃣ `/clone [URL]` : Cʟᴏɴᴇ GɪᴛHᴜʙ Rᴇᴘᴏ.\n"
-            "7️⃣ `/export` : Dᴏᴡɴʟᴏᴀᴅ Wᴏʀᴋsᴘᴀᴄᴇ ZIP.\n"
+            "7️⃣ `/backup_proj` : Dᴏᴡɴʟᴏᴀᴅ Wᴏʀᴋsᴘᴀᴄᴇ ZIP.\n"
             "8️⃣ `/addcollab [proj] [uid]` : Iɴᴠɪᴛᴇ Usᴇʀ.\n"
-            "9️⃣ `/myfiles` : Gʀᴀᴘʜɪᴄᴀʟ Fɪʟᴇ Mᴀɴᴀɢᴇʀ."
+            "9️⃣ `/collabs` : Vɪᴇᴡ Cᴏʟʟᴀʙ Iɴғᴏ.\n"
+            "🔟 `/myfiles` : Gʀᴀᴘʜɪᴄᴀʟ Fɪʟᴇ Mᴀɴᴀɢᴇʀ.\n"
+            "📂 `/deletefile [path]` : Dᴇʟᴇᴛᴇ sᴘᴇᴄɪғɪᴄ ғɪʟᴇ."
         )
         if user_id in ADMIN_IDS:
             txt += (
@@ -838,20 +1001,52 @@ async def admin_deleteproj_cmd(client: Client, message: Message):
     else: await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
 
 # -- USER COMMANDS --
+
+@app.on_message(filters.command("collabs"))
+async def view_collabs(client: Client, message: Message):
+    user_id = message.from_user.id
+    active_proj_str = db.get_active_project(user_id)
+    if not active_proj_str: return await message.reply_text("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.")
+    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+    
+    collabs = get_collabs()
+    key = f"{owner_id}:{proj_name}"
+    collab_users = collabs.get(key, [])
+    
+    text = f"👥 **Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴғᴏ:** `{proj_name}`\n━━━━━━━━━━━━━━━━━━━━\n"
+    text += f"👑 **Oᴡɴᴇʀ:** `{owner_id}`\n\n"
+    if collab_users:
+        text += "🤝 **Cᴏʟʟᴀʙᴏʀᴀᴛᴏʀs:**\n"
+        for cu in collab_users: text += f" ├─ `{cu}`\n"
+    else: text += "*(No collaborators added)*\n"
+        
+    await message.reply_text(text)
+
 @app.on_message(filters.command("addcollab"))
 async def add_collab(client: Client, message: Message):
     if len(message.command) < 3: return await message.reply_text("Usaɢᴇ: `/addcollab [project_name] [user_id]`")
     proj_name = message.command[1]
-    collab_id = int(message.command[2])
     user_id = message.from_user.id
-    if not os.path.exists(get_project_dir(user_id, proj_name)): return await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
-    collabs = get_collabs()
-    key = f"{user_id}:{proj_name}"
-    if key not in collabs: collabs[key] = []
-    if collab_id not in collabs[key]:
-        collabs[key].append(collab_id)
-        save_collabs(collabs)
-    await message.reply_text(f"🤝 Usᴇʀ `{collab_id}` ᴀᴅᴅᴇᴅ ᴀs ᴄᴏʟʟᴀʙᴏʀᴀᴛᴏʀ ᴛᴏ `{proj_name}`.")
+    
+    try: collab_id = int(message.command[2])
+    except ValueError: return await message.reply_text("❌ Iɴᴠᴀʟɪᴅ Usᴇʀ ID.")
+        
+    if not os.path.exists(get_project_dir(user_id, proj_name)): 
+        return await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
+        
+    invite_id = uuid.uuid4().hex[:8]
+    PENDING_INVITES[invite_id] = {"collab_id": collab_id, "owner_id": user_id, "proj_name": proj_name}
+    
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Accept", callback_data=f"collab_acc_{invite_id}"),
+         InlineKeyboardButton("❌ Reject", callback_data=f"collab_rej_{invite_id}")]
+    ])
+    
+    try:
+        await client.send_message(collab_id, f"🤝 **Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴᴠɪᴛᴇ!**\n\nUsᴇʀ `{user_id}` ʜᴀs ɪɴᴠɪᴛᴇᴅ ʏᴏᴜ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇɪʀ ᴡᴏʀᴋsᴘᴀᴄᴇ: `{proj_name}`.", reply_markup=kb)
+        await message.reply_text(f"⏳ Iɴᴠɪᴛᴀᴛɪᴏɴ sᴇɴᴛ ᴛᴏ `{collab_id}` ᴘᴇɴᴅɪɴɢ ᴀᴄᴄᴇᴘᴛᴀɴᴄᴇ.")
+    except Exception as e:
+        await message.reply_text(f"❌ Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ (Bᴏᴛ ʙʟᴏᴄᴋᴇᴅ ᴏʀ ɴᴏᴛ sᴛᴀʀᴛᴇᴅ ʙʏ ᴜsᴇʀ):\n`{e}`")
 
 @app.on_message(filters.command("remcollab"))
 async def rem_collab(client: Client, message: Message):
@@ -875,7 +1070,7 @@ async def create_project(client: Client, message: Message):
     db.set_active_project(message.from_user.id, proj)
     await message.reply_text(f"✅ Bʏᴛᴇ Hᴏsᴛ Pʀᴏᴊᴇᴄᴛ `{proj}` ᴄʀᴇᴀᴛᴇᴅ!")
 
-@app.on_message(filters.command("deleteproject"))
+@app.on_message(filters.command(["deleteproject", "rmproject"]))
 async def cmd_delete_project(client: Client, message: Message):
     if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: `/deleteproject [name]`")
     project_name = message.command[1]
@@ -896,6 +1091,27 @@ async def cmd_delete_project(client: Client, message: Message):
         if db.get_active_project(user_id) == project_name: db.set_active_project(user_id, None)
         await message.reply_text(f"✅ Pʀᴏᴊᴇᴄᴛ `{project_name}` ᴅᴇʟᴇᴛᴇᴅ.")
     else: await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
+
+@app.on_message(filters.command(["deletefile", "rmfile"]))
+async def delete_file_cmd(client: Client, message: Message):
+    user_id = message.from_user.id
+    active_proj_str = db.get_active_project(user_id)
+    if not active_proj_str: return await message.reply_text("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.")
+    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: `/deletefile [path/to/file]`")
+    
+    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+    rel_path = message.command[1]
+    
+    if rel_path == "collab_audit.log" and user_id != owner_id:
+        return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
+        
+    filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
+    if os.path.exists(filepath):
+        os.remove(filepath)
+        log_collab_event(owner_id, proj_name, user_id, f"Deleted file via command: {rel_path}")
+        await message.reply_text(f"✅ Dᴇʟᴇᴛᴇᴅ `{rel_path}`.")
+    else:
+        await message.reply_text("❌ Fɪʟᴇ ɴᴏᴛ ғᴏᴜɴᴅ.")
 
 @app.on_message(filters.command("myprojects"))
 async def my_projects_cmd(client: Client, message: Message):
@@ -1004,7 +1220,7 @@ async def check_logs(client: Client, message: Message):
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
     await message.reply_text(f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n```log\n{safe_text(tail[-3800:])}\n```", reply_markup=kb)
 
-@app.on_message(filters.command("export"))
+@app.on_message(filters.command(["export", "backup_proj", "download"]))
 async def export_project(client: Client, message: Message):
     user_id = message.from_user.id
     active_proj_str = db.get_active_project(user_id)
@@ -1023,7 +1239,7 @@ async def export_project(client: Client, message: Message):
     await asyncio.to_thread(_export_zip)
             
     await msg.edit_text("📤 Uᴘʟᴏᴀᴅɪɴɢ...")
-    await message.reply_document(document=zip_path, caption=f"📦 **Exᴘᴏʀᴛᴇᴅ:** `{proj_name}`")
+    await message.reply_document(document=zip_path, caption=f"📦 **Wᴏʀᴋsᴘᴀᴄᴇ Bᴀᴄᴋᴜᴘ:** `{proj_name}`")
     os.remove(zip_path)
 
 @app.on_message(filters.command("import"))
@@ -1039,6 +1255,10 @@ async def rename_item(client: Client, message: Message):
     
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     old_name, new_name = message.command[1], message.command[2]
+    
+    if old_name == "collab_audit.log" and owner_id != user_id:
+        return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
+        
     if ".." in old_name or ".." in new_name: return await message.reply_text("❌ Iɴᴠᴀʟɪᴅ ᴘᴀᴛʜ.")
     
     project_dir = get_project_dir(owner_id, proj_name)
@@ -1151,19 +1371,14 @@ async def main_startup():
         BotCommand("myfiles", "Exᴘʟᴏʀᴇʀ/Eᴅɪᴛᴏʀ"),
         BotCommand("myprojects", "Wᴏʀᴋsᴘᴀᴄᴇs"),
         BotCommand("newproject", "Cʀᴇᴀᴛᴇ Pʀᴏᴊᴇᴄᴛ"), 
-        BotCommand("clone", "Cʟᴏɴᴇ GɪᴛHᴜʙ Rᴇᴘᴏ"),
         BotCommand("addcollab", "Aᴅᴅ Pᴀʀᴛɴᴇʀ"), 
-        BotCommand("remcollab", "Rᴇᴍᴏᴠᴇ Pᴀʀᴛɴᴇʀ"),
+        BotCommand("collabs", "Cᴏʟʟᴀʙ Iɴғᴏ"),
         BotCommand("run", "Rᴜɴ Sᴄʀɪᴘᴛ"), 
         BotCommand("restart", "Rᴇsᴛᴀʀᴛ Fɪʟᴇ"),
         BotCommand("stop", "Sᴛᴏᴘ Sᴄʀɪᴘᴛ"),
-        BotCommand("input", "Sᴇɴᴅ Tᴇʀᴍɪɴᴀʟ Iɴᴘᴜᴛ"),
         BotCommand("logs", "Vɪᴇᴡ Tᴇʀᴍɪɴᴀʟ Lᴏɢs"),
-        BotCommand("rename", "Rᴇɴᴀᴍᴇ Fɪʟᴇ"),
-        BotCommand("mkdir", "Cʀᴇᴀᴛᴇ Fᴏʟᴅᴇʀ"), 
-        BotCommand("rmdir", "Dᴇʟᴇᴛᴇ Fᴏʟᴅᴇʀ"),
-        BotCommand("export", "Dᴏᴡɴʟᴏᴀᴅ ZIP"),
-        BotCommand("tree", "Pʀᴏᴊᴇᴄᴛ Mᴀᴘ")
+        BotCommand("backup_proj", "Bᴀᴄᴋᴜᴘ/Dᴏᴡɴʟᴏᴀᴅ"),
+        BotCommand("deletefile", "Dᴇʟᴇᴛᴇ Fɪʟᴇ"),
     ])
     print("✅ Byte Host Cloud OS Active! Editor, Collab, & Auto-Heal Engine Running.")
     asyncio.create_task(auto_backup_loop(app))
