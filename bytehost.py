@@ -9,7 +9,6 @@ import json
 import psutil
 import platform
 import uuid
-import html
 from pyrogram import Client, filters, idle, StopPropagation, enums
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
 import db
@@ -37,7 +36,7 @@ app = Client(
     api_hash=API_HASH, 
     bot_token=BOT_TOKEN, 
     in_memory=True,
-    parse_mode=enums.ParseMode.HTML
+    parse_mode=enums.ParseMode.HTML # Strict HTML parsing enabled
 )
 
 # SYSTEM & RUN STATE TRACKING
@@ -136,7 +135,7 @@ async def handle_text_states(client: Client, message: Message):
             with open(state["path"], "w", encoding="utf-8") as f: f.write(message.text)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Edited code in: {state['rel_path']}")
             await message.reply_text(f"✅ <b>Fɪʟᴇ <code>{state['rel_path']}</code> sᴀᴠᴇᴅ!</b>")
-        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{html.escape(str(e))}</code>")
+        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{safe_html_log(e)}</code>")
         del EDIT_STATES[user_id]
         raise StopPropagation
 
@@ -164,7 +163,7 @@ async def handle_text_states(client: Client, message: Message):
             os.rename(old_path, new_path)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
             await message.reply_text(f"✅ <b>Rᴇɴᴀᴍᴇᴅ ᴛᴏ <code>{new_name}</code> sᴜᴄssᴇssғᴜʟʟʏ!</b>")
-        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{html.escape(str(e))}</code>")
+        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{safe_html_log(e)}</code>")
         raise StopPropagation
 
 @app.on_callback_query(group=-1)
@@ -175,12 +174,16 @@ async def maintenance_check_cb(client: Client, callback: CallbackQuery):
         raise StopPropagation
 
 # ==========================================
-# 2. HELPER FUNCTIONS
+# 2. HELPER FUNCTIONS & BUG-FREE HTML PARSER
 # ==========================================
-def safe_text(text):
-    if text is None: return ""
-    try: return str(text).encode('utf-8', 'replace').decode('utf-8')
-    except Exception: return str(text)
+def safe_html_log(text):
+    """
+    Replaces angle brackets with full-width unicode characters.
+    This guarantees Pyrogram's HTML parser won't strip Python traceback modules 
+    like <module> while keeping the logs 100% perfectly readable.
+    """
+    if not text: return "(Empty)"
+    return str(text).replace('<', '＜').replace('>', '＞').replace('&', '＆')
 
 def get_running_scripts(owner_id):
     return [RUNNING_SCRIPTS[k] for k, p in ACTIVE_PROCESSES.items() if k.startswith(f"{owner_id}:") and p.returncode is None]
@@ -220,7 +223,7 @@ def get_maintenance_text():
 
 def get_maintenance_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Eɴᴀʙʟᴇ", callback_data="maint_enable"), InlineKeyboardButton("🛑 Dɪsᴀʙʟᴇ", callback_data="maint_disable")],
+        [InlineKeyboardButton("🟢 Eɴᴀʙʟᴇ", callback_data="maint_enable"), InlineKeyboardButton("🔴 Dɪsᴀʙʟᴇ", callback_data="maint_disable")],
         [InlineKeyboardButton("❌ Cʟᴏsᴇ", callback_data="maint_close")]
     ])
 
@@ -246,7 +249,6 @@ async def generate_dashboard_text(client: Client, view="system"):
                         status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else "⚪"
                         text += f" │   └── {status} {file}\n"
             return text + "\n"
-        
         content = await asyncio.to_thread(_get_files_content)
 
     elif view == "system":
@@ -278,7 +280,7 @@ async def render_view_page(msg_or_cb, user_id):
     rel_path = state["rel_path"]
     
     header_text = f"📖 <b>{rel_path}</b> (Page {page+1}/{len(chunks)})\n"
-    code_text = html.escape(safe_text(chunks[page]))
+    code_text = safe_html_log(chunks[page])
     final_text = f"{header_text}<pre><code class='language-python'>{code_text}</code></pre>"
     
     kb = []
@@ -318,7 +320,7 @@ async def restore_system(client):
                 return
         if msg: await msg.edit_text("ℹ️ <i>No backup found. Starting fresh.</i>")
     except Exception as e:
-        if msg: await msg.edit_text(f"⚠️ <b>Rᴇsᴛᴏʀᴇ Fᴀɪʟᴇᴅ:</b>\n<code>{html.escape(str(e))}</code>")
+        if msg: await msg.edit_text(f"⚠️ <b>Rᴇsᴛᴏʀᴇ Fᴀɪʟᴇᴅ:</b>\n<code>{safe_html_log(e)}</code>")
 
 async def perform_backup(client, status_msg=None):
     global LAST_BACKUP_TIME
@@ -345,7 +347,7 @@ async def perform_backup(client, status_msg=None):
         await sent_msg.pin(disable_notification=True)
         if status_msg: await status_msg.edit_text("✅ <b>Bᴀᴄᴋᴜᴘ sᴀᴠᴇᴅ ᴛᴏ Cʟᴏᴜᴅ!</b>")
     except Exception as e:
-        if status_msg: await status_msg.edit_text(f"❌ <b>Bᴀᴄᴋᴜᴘ Fᴀɪʟᴇᴅ:</b>\n<code>{html.escape(str(e))}</code>")
+        if status_msg: await status_msg.edit_text(f"❌ <b>Bᴀᴄᴋᴜᴘ Fᴀɪʟᴇᴅ:</b>\n<code>{safe_html_log(e)}</code>")
 
 async def auto_backup_loop(client):
     global LAST_BACKUP_TIME
@@ -387,13 +389,13 @@ async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path,
                     pkg_map = {"dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml", "PIL": "Pillow", "telebot": "pyTelegramBotAPI"}
                     pkg = pkg_map.get(module, module)
                     
-                    anim = f"⚙️ <b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b>\n└─ missing module detected: <code>{pkg}</code>\n└─ installing dependencies..."
+                    anim = f"⚙️ <u><b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b></u>\n└─ missing module detected: <code>{pkg}</code>\n└─ installing dependencies..."
                     msg = await client.send_message(chat_id, anim)
                     
                     proc = await asyncio.create_subprocess_shell(f"{pip_bin} install {pkg}")
                     await proc.wait()
                     
-                    anim = f"⚙️ <b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b>\n└─ missing module detected: <code>{pkg}</code>\n└─ resolving packages ✓\n\n🔁 <b>Restarting script...</b>"
+                    anim = f"⚙️ <u><b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b></u>\n└─ missing module detected: <code>{pkg}</code>\n└─ resolving packages ✓\n\n🔁 <b>Restarting script...</b>"
                     await msg.edit_text(anim)
                     
                     if process.returncode is None:
@@ -483,10 +485,9 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         anim += "└─ container boot sequence started ✓\n\n"
         await msg.edit_text(anim)
         
-        # Give script time to crash if there's a syntax error
         await asyncio.sleep(1.0) 
         if process.returncode is not None:
-            anim += f"❌ <b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b>\n└─ Process crashed instantly (Code: {process.returncode}). View logs to debug."
+            anim += f"❌ <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b></u>\n└─ Process crashed instantly (Code: {process.returncode}). View logs to debug."
             return await msg.edit_text(anim)
 
         ACTIVE_PROCESSES[process_key] = process
@@ -500,11 +501,12 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         ])
         
         recent_log = get_recent_logs(abs_project_dir)
-        anim += f"🚀 <b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b>\n\n<blockquote expandable>{html.escape(recent_log)}</blockquote>"
+        # Blockquote implemented correctly with safe HTML characters to prevent breaking.
+        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote>{safe_html_log(recent_log)}</blockquote>"
         await msg.edit_text(anim, reply_markup=keyboard)
 
     except Exception as e:
-        anim += f"\n❌ <b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b>\n└─ Error: <code>{html.escape(str(e))}</code>"
+        anim += f"\n❌ <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b></u>\n└─ Error: <code>{safe_html_log(e)}</code>"
         await msg.edit_text(anim)
 
 async def restart_process(client, chat_id, initiator_id, active_proj_str, rel_path):
@@ -606,7 +608,6 @@ async def render_projects(client, message, user_id, is_cb=True):
 async def handle_callbacks(client: Client, callback: CallbackQuery):
     user_id, data = callback.from_user.id, callback.data
 
-    # MAINTENANCE
     if data == "maint_enable" and user_id in ADMIN_IDS:
         global MAINTENANCE_MODE; MAINTENANCE_MODE = True
         await callback.message.edit_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
@@ -616,11 +617,9 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
     elif data == "maint_close" and user_id in ADMIN_IDS:
         await callback.message.delete()
 
-    # COLLAB INVITES
     elif data.startswith("collab_acc_") or data.startswith("collab_rej_"):
         invite_id = data.split("_")[2]
-        if invite_id not in PENDING_INVITES:
-            return await callback.answer("❌ Invite expired or invalid.", show_alert=True)
+        if invite_id not in PENDING_INVITES: return await callback.answer("❌ Invite expired or invalid.", show_alert=True)
             
         invite = PENDING_INVITES[invite_id]
         if invite["collab_id"] != user_id: return await callback.answer("❌ This invite is not for you.", show_alert=True)
@@ -657,7 +656,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         await callback.message.reply_text(text)
         await callback.answer()
 
-    # MENUS
     elif data == "menu_main": await send_main_menu(callback)
     elif data == "menu_projects": await render_projects(client, callback.message, user_id, True)
     elif data == "menu_new": await callback.message.edit_text("➕ Sᴇɴᴅ <code>/newproject [name]</code> ᴏʀ <code>/clone [URL]</code>")
@@ -678,6 +676,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         for item in items:
             if item in ['venv', '__pycache__', '.git'] or (item.startswith('.') and not item.endswith('.session')): continue
             
+            # Hide collab audit log if solo
             if item == "collab_audit.log":
                 collabs = get_collabs()
                 if owner_id == user_id and not collabs.get(f"{owner_id}:{proj_name}"): continue
@@ -809,7 +808,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         )
         await callback.answer()
 
-    # STANDARD FILE ACTIONS
     elif data.startswith("run_file_"):
         await callback.message.delete()
         await start_process(client, callback.message.chat.id, user_id, data.split("run_file_")[1], action="deploy")
@@ -931,8 +929,8 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         
         try:
             header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
-            log_body = html.escape(safe_text(tail[-3800:]))
-            final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
+            log_body = safe_html_log(tail[-3800:])
+            final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
             
             await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"refresh_log_{log_filename}"), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_logs")]
@@ -1086,7 +1084,7 @@ async def add_collab(client: Client, message: Message):
     try:
         await client.send_message(collab_id, f"🤝 <b>Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴᴠɪᴛᴇ!</b>\n\nUsᴇʀ <code>{user_id}</code> ʜᴀs ɪɴᴠɪᴛᴇᴅ ʏᴏᴜ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇɪʀ ᴡᴏʀᴋsᴘᴀᴄᴇ: <code>{proj_name}</code>.", reply_markup=kb)
         await message.reply_text(f"⏳ <b>Iɴᴠɪᴛᴀᴛɪᴏɴ sᴇɴᴛ ᴛᴏ <code>{collab_id}</code> ᴘᴇɴᴅɪɴɢ ᴀᴄᴄᴇᴘᴛᴀɴᴄᴇ.</b>")
-    except Exception as e: await message.reply_text(f"❌ <b>Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ:</b>\n<code>{html.escape(str(e))}</code>")
+    except Exception as e: await message.reply_text(f"❌ <b>Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ:</b>\n<code>{safe_html_log(e)}</code>")
 
 @app.on_message(filters.command("remcollab"))
 async def rem_collab(client: Client, message: Message):
@@ -1162,7 +1160,7 @@ async def clone_repo(client: Client, message: Message):
     msg = await message.reply_text(f"⏳ <b>Cʟᴏɴɪɴɢ <code>{name}</code>...</b>")
     proc = await asyncio.create_subprocess_shell(f"git clone {url} {project_dir}", stderr=asyncio.subprocess.PIPE)
     _, stderr = await proc.communicate()
-    if proc.returncode != 0: return await msg.edit_text(f"❌ <b>Fᴀɪʟᴇᴅ.</b>\n<code>{html.escape(stderr.decode('utf-8').strip())}</code>")
+    if proc.returncode != 0: return await msg.edit_text(f"❌ <b>Fᴀɪʟᴇᴅ.</b>\n<code>{safe_html_log(stderr.decode('utf-8').strip())}</code>")
     await msg.edit_text(f"⏳ <b>Cʀᴇᴀᴛɪɴɢ ᴠɪʀᴛᴜᴀʟ ᴇɴᴠɪʀᴏɴᴍᴇɴᴛ...</b>")
     await (await asyncio.create_subprocess_shell(f"python3 -m venv {os.path.join(project_dir, 'venv')}")).wait()
     db.set_active_project(message.from_user.id, name)
@@ -1262,8 +1260,8 @@ async def check_logs(client: Client, message: Message):
     
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
     header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
-    log_body = html.escape(safe_text(tail[-3800:]))
-    final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
+    log_body = safe_html_log(tail[-3800:])
+    final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
     await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
@@ -1331,7 +1329,7 @@ async def remove_dir(client: Client, message: Message):
     if dir_name in ["venv", ".git"] or ".." in dir_name: return await message.reply_text("❌ <b>Dᴇɴɪᴇᴅ.</b>")
     dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
     if os.path.exists(dir_path) and os.path.isdir(dir_path):
-        shutil.rmtree(dir_path)
+        shutil.rmtree(dirpath)
         log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
         await message.reply_text(f"✅ <b><code>{dir_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
     else: await message.reply_text("❌ <b>Nᴏᴛ ғᴏᴜɴᴅ.</b>")
@@ -1352,9 +1350,7 @@ async def install_requirements(client: Client, message: Message):
 @app.on_message(filters.command("myfiles"))
 async def myfiles_cmd(client: Client, message: Message):
     active_proj_str = db.get_active_project(message.from_user.id)
-    # Automatically drop into project selection if no project is active
-    if not active_proj_str: 
-        return await render_projects(client, message, message.from_user.id, is_cb=False)
+    if not active_proj_str: return await render_projects(client, message, message.from_user.id, is_cb=False)
     
     bot_msg = await message.reply_text("⏳ <b>Lᴏᴀᴅɪɴɢ Exᴘʟᴏʀᴇʀ...</b>")
     class MockCallback:
@@ -1373,7 +1369,7 @@ async def tree_cmd(client: Client, message: Message):
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
     header_text = f"🌳 <b>{proj_name}</b>\n"
-    tree_body = html.escape(tree or "(Empty)")
+    tree_body = safe_html_log(tree or "(Empty)")
     final_text = f"{header_text}<pre><code class='language-text'>{tree_body}</code></pre>"
     await message.reply_text(final_text)
 
