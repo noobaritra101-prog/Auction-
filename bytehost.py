@@ -14,6 +14,13 @@ from pyrogram import Client, filters, idle, StopPropagation
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
 import db
 
+# RAM Limiter logic (Only works on Linux/Unix VPS environments)
+try:
+    import resource
+    HAS_RESOURCE = True
+except ImportError:
+    HAS_RESOURCE = False
+
 # --- CONFIGURATION & STATE ---
 API_ID = "26759620"        
 API_HASH = "e5c2cfff7011b7fee949ed8293bafde8"    
@@ -23,8 +30,17 @@ ADMIN_IDS = [5716292610]
 # 🚨 CLOUD BACKUP CHANNEL 🚨
 BACKUP_CHANNEL_ID = "@main_group_for_backup"
 
-# Initialize Client in-memory for faster volatile operations
-app = Client("ByteHostBot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+# Initialize Client
+app = Client(
+    "ByteHostBot", 
+    api_id=API_ID, 
+    api_hash=API_HASH, 
+    bot_token=BOT_TOKEN, 
+    in_memory=True
+    # To unlock the true 2GB Pyrogram limit, uncomment below and point to your local API server:
+    # workdir=".",
+    # test_mode=False,
+)
 
 # SYSTEM & RUN STATE TRACKING
 BOT_START_TIME = time.time()
@@ -34,6 +50,7 @@ EDIT_STATES = {}
 RENAME_STATES = {} 
 VIEW_STATES = {}
 PENDING_INVITES = {}
+USER_CWD = {} # Tracks the current working directory for file uploads
 BASE_DIR = "./projects"
 MAINTENANCE_MODE = False
 
@@ -156,7 +173,7 @@ async def handle_text_states(client: Client, message: Message):
         try:
             os.rename(old_path, new_path)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
-            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄᴄᴇssғᴜʟʟʏ!**")
+            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄssᴇssғᴜʟʟʏ!**")
         except Exception as e:
             await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
             
@@ -211,38 +228,13 @@ def get_file_icon(filename):
 def get_maintenance_text():
     status_icon = "🟢 Eɴᴀʙʟᴇᴅ" if MAINTENANCE_MODE else "🔴 Dɪsᴀʙʟᴇᴅ"
     return (f"ι Mᴏɴᴀʀᴄʜ 🪼:\n━━━━━━━━━━━━━━━━━━━━\n🔧 Mᴀɪɴᴛᴇɴᴀɴᴄᴇ Sʏsᴛᴇᴍ\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"📡 Sᴛᴀᴛᴜs    • {status_icon}\n🔒 Aᴄᴄᴇss    • Aᴅᴍɪɴ Oɴʟʏ\n⚙️ Sᴄʀɪᴘᴛs   • Rᴜɴɴɪɴɢ\n━━━━━━━━━━━━━━━━━━━━")
+            f"📡 Sᴛᴀᴛᴜs   • {status_icon}\n🔒 Aᴄᴄᴇss   • Aᴅᴍɪɴ Oɴʟʏ\n⚙️ Sᴄʀɪᴘᴛs   • Rᴜɴɴɪɴɢ\n━━━━━━━━━━━━━━━━━━━━")
 
 def get_maintenance_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🟢 Eɴᴀʙʟᴇ", callback_data="maint_enable"), InlineKeyboardButton("🔴 Dɪsᴀʙʟᴇ", callback_data="maint_disable")],
         [InlineKeyboardButton("❌ Cʟᴏsᴇ", callback_data="maint_close")]
     ])
-
-async def generate_smart_requirements(project_dir):
-    def _extract():
-        stdlib = sys.stdlib_module_names if hasattr(sys, 'stdlib_module_names') else {'os', 'sys', 'time', 'json', 'asyncio', 're', 'math', 'shutil', 'platform', 'ast', 'datetime'}
-        pkg_map = {"bs4": "beautifulsoup4", "cv2": "opencv-python", "dotenv": "python-dotenv", "PIL": "Pillow", "yaml": "PyYAML", "telebot": "pyTelegramBotAPI"}
-        imports = set()
-        for root, _, files in os.walk(project_dir):
-            if 'venv' in root or '__pycache__' in root: continue
-            for file in files:
-                if file.endswith('.py'):
-                    try:
-                        with open(os.path.join(root, file), "r", encoding="utf-8") as f: tree = ast.parse(f.read())
-                        for node in ast.walk(tree):
-                            if isinstance(node, ast.Import):
-                                for alias in node.names: imports.add(alias.name.split('.')[0])
-                            elif isinstance(node, ast.ImportFrom) and node.module:
-                                imports.add(node.module.split('.')[0])
-                    except Exception: pass
-        needed = {pkg_map.get(i, i) for i in imports if i not in stdlib and not i.startswith('_')}
-        if needed:
-            req_path = os.path.join(project_dir, "requirements.txt")
-            with open(req_path, "w") as f: f.write("\n".join(needed))
-            return req_path
-        return None
-    return await asyncio.to_thread(_extract)
 
 async def generate_dashboard_text(client: Client, view="system"):
     header = "━━━━━━━━━━━━━━━━━━━━\n🌐 **Bʏᴛᴇ Hᴏsᴛ Cʟᴏᴜᴅ OS • v4.0**\n━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -297,7 +289,8 @@ async def render_view_page(msg_or_cb, user_id):
     chunks = state["chunks"]
     rel_path = state["rel_path"]
     
-    text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n```python\n{safe_text(chunks[page])}\n```"
+    text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n```python\n{safe_text(chunks[page])}\n
+```"
     
     kb = []
     nav_row = []
@@ -445,20 +438,23 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         await (await asyncio.create_subprocess_shell(f"python3 -m venv {venv_dir}")).wait()
         await msg.delete()
 
-    pip_bin = os.path.join(venv_dir, "bin", "pip")
-    req_path = os.path.join(abs_project_dir, "requirements.txt")
-    
-    msg = await client.send_message(chat_id, "🔍 Aɴᴀʟʏᴢɪɴɢ Iᴍᴘᴏʀᴛs...")
-    new_req = await generate_smart_requirements(abs_project_dir)
-    if new_req or os.path.exists(req_path):
-        await msg.edit_text("📦 Iɴsᴛᴀʟʟɪɴɢ Dᴇᴘᴇɴᴅᴇɴᴄɪᴇs...")
-        await (await asyncio.create_subprocess_shell(f"{pip_bin} install -r {req_path}", stdout=asyncio.subprocess.DEVNULL)).wait()
-    await msg.delete()
+    # --- 1.2 GB RAM LIMITER (LINUX ONLY) ---
+    def enforce_ram_limit():
+        if HAS_RESOURCE:
+            try:
+                # 1.2 GB converted into bytes
+                max_bytes = int(1.2 * 1024 * 1024 * 1024)
+                resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+            except Exception:
+                pass
+    # ---------------------------------------
 
+    # Launch Subprocess with Memory Limiter enabled
     process = await asyncio.create_subprocess_exec(
         os.path.join(venv_dir, "bin", "python"), "-u", rel_path,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        cwd=abs_project_dir 
+        cwd=abs_project_dir,
+        preexec_fn=enforce_ram_limit if HAS_RESOURCE else None 
     )
     
     ACTIVE_PROCESSES[process_key] = process
@@ -585,7 +581,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
     elif data == "maint_close" and user_id in ADMIN_IDS:
         await callback.message.delete()
 
-    # COLLAB INVITES ACCEPT/REJECT
+    # COLLAB INVITES
     elif data.startswith("collab_acc_") or data.startswith("collab_rej_"):
         invite_id = data.split("_")[2]
         if invite_id not in PENDING_INVITES:
@@ -613,7 +609,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             except: pass
         del PENDING_INVITES[invite_id]
 
-    # COLLAB INFO MODAL
     elif data == "collab_info":
         active_proj_str = db.get_active_project(user_id)
         if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.", show_alert=True)
@@ -639,6 +634,8 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         rel_path = data[3:]
         active_proj_str = db.get_active_project(user_id)
         if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
+        
+        USER_CWD[user_id] = rel_path # Tracks current path for correct file uploads
             
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
         target_dir = os.path.join(get_project_dir(owner_id, proj_name), rel_path) if rel_path != "." else get_project_dir(owner_id, proj_name)
@@ -684,6 +681,10 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         else:
             keyboard.append([InlineKeyboardButton("▶️ Rᴜɴ Fɪʟᴇ", callback_data=f"run_file_{rel_path}"[:64])])
             
+        # Add Install Deps button dynamically if it's a requirements file
+        if rel_path.endswith("requirements.txt"):
+            keyboard.insert(0, [InlineKeyboardButton("📦 Install Deps", callback_data=f"req_inst_{rel_path}"[:64])])
+
         if rel_path == "collab_audit.log" and owner_id != user_id:
             keyboard.extend([
                 [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64])],
@@ -696,6 +697,19 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
                 [InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64]), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
             ])
         await callback.message.edit_text(f"📄 **Fɪʟᴇ:** `{rel_path}`\n\nCʜᴏᴏsᴇ ᴀɴ ᴀᴄᴛɪᴏɴ ʙᴇʟᴏᴡ:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    # MANUAL DEPENDENCY INSTALLER BUTTON
+    elif data.startswith("req_inst_"):
+        rel_path = data.split("req_inst_")[1]
+        active_proj_str = db.get_active_project(user_id)
+        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
+        req_path = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
+        venv_pip = os.path.join(get_project_dir(owner_id, proj_name), "venv", "bin", "pip")
+        
+        await callback.answer("⏳ Installing dependencies...", show_alert=False)
+        msg = await callback.message.reply_text("⏳ Installing...")
+        await (await asyncio.create_subprocess_shell(f"{venv_pip} install -r {req_path}")).wait()
+        await msg.edit_text("✅ Dependencies installed!")
 
     # FILE VIEWER & EDITOR (With Pagination)
     elif data.startswith("viewfl_"):
@@ -1200,7 +1214,7 @@ async def send_input(client: Client, message: Message):
     
     target_process.stdin.write((input_text + "\n").encode('utf-8'))
     await target_process.stdin.drain()
-    await message.reply_text(f"⌨️ Sᴇɴᴛ ɪɴᴘᴜᴛ sᴜᴄᴄᴇssғᴜʟʟʏ.")
+    await message.reply_text(f"⌨️ Sᴇɴᴛ ɪɴᴘᴜᴛ sᴜᴄssᴇssғᴜʟʟʏ.")
 
 @app.on_message(filters.command("logs"))
 async def check_logs(client: Client, message: Message):
@@ -1218,7 +1232,8 @@ async def check_logs(client: Client, message: Message):
     tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
     
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
-    await message.reply_text(f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n```log\n{safe_text(tail[-3800:])}\n```", reply_markup=kb)
+    await message.reply_text(f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n```log\n{safe_text(tail[-3800:])}\n
+```", reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
 async def export_project(client: Client, message: Message):
@@ -1343,12 +1358,26 @@ async def tree_cmd(client: Client, message: Message):
 # ==========================================
 @app.on_message(filters.document & filters.private)
 async def handle_file_upload(client: Client, message: Message):
+    # --- 500 MB LIMIT CHECK ---
+    MAX_FILE_SIZE = 500 * 1024 * 1024 # 500 MB in bytes
+    if message.document.file_size > MAX_FILE_SIZE:
+        return await message.reply_text("❌ **Upload Denied:** File exceeds the 500 MB limit.")
+    # --------------------------
+
     user_id = message.from_user.id
     active_proj_str = db.get_active_project(user_id)
     if not active_proj_str: return await message.reply_text("❌ Sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴊᴇᴄᴛ ᴏʀ ᴡᴏʀᴋsᴘᴀᴄᴇ ғɪʀsᴛ!")
     
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    path = os.path.join(get_project_dir(owner_id, proj_name), message.document.file_name)
+    
+    # Grab the current directory the user is looking at in the file manager
+    cwd = USER_CWD.get(user_id, ".") 
+    target_dir = os.path.join(get_project_dir(owner_id, proj_name), cwd)
+    
+    # Ensure the folder exists before saving
+    os.makedirs(target_dir, exist_ok=True)
+    
+    path = os.path.join(target_dir, message.document.file_name)
     
     msg = await message.reply_text("📥 Dᴏᴡɴʟᴏᴀᴅɪɴɢ...")
     await message.download(path)
@@ -1358,8 +1387,12 @@ async def handle_file_upload(client: Client, message: Message):
             os.remove(path)
         await asyncio.to_thread(_extract)
         
-    log_collab_event(owner_id, proj_name, user_id, f"Uploaded file: {message.document.file_name}")
-    await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ: `{proj_name}`")
+    log_collab_event(owner_id, proj_name, user_id, f"Uploaded file: {message.document.file_name} to {cwd}")
+    
+    if cwd == ".":
+        await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ ʀᴏᴏᴛ: `{proj_name}`")
+    else:
+        await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ғᴏʟᴅᴇʀ: `{proj_name}/{cwd}`")
 
 # ==========================================
 # 10. STARTUP
