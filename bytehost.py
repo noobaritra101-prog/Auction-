@@ -70,7 +70,8 @@ if os.path.exists("backup_config.json"):
 def create_btn(text, cb=None, url=None, color="primary"):
     """
     Smart wrapper to future-proof Telegram's color updates. 
-    Accepts color="success"|"danger"|"primary" logically without crashing Pyrogram.
+    Accepts color="success"|"danger"|"primary" logically without crashing Pyrogram,
+    stripping the param since standard inline buttons don't support colors natively yet.
     """
     kwargs = {"text": text}
     if url: kwargs["url"] = url
@@ -332,7 +333,7 @@ async def restore_system(client):
                     os.remove(file_path)
                 await asyncio.to_thread(_extract)
                 
-                if msg: await msg.edit_text("✅ <b>Rᴇsᴛᴏʀᴇ Cᴏᴍᴘʟᴇᴛᴇ!</b>")
+                if msg: await msg.edit_text("✅ <b>Rᴇsᴛᴏʀᴇ CᴏᴍPLᴇᴛᴇ!</b>")
                 return
         if msg: await msg.edit_text("ℹ️ <i>No backup found. Starting fresh.</i>")
     except Exception as e:
@@ -516,7 +517,7 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         ])
         
         recent_log = get_recent_logs(abs_project_dir)
-        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote expandable>{safe_html_log(recent_log)}</blockquote>"
+        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote>{safe_html_log(recent_log)}</blockquote>"
         await msg.edit_text(anim, reply_markup=keyboard)
 
     except Exception as e:
@@ -943,7 +944,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         try:
             header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
             log_body = safe_html_log(tail[-3800:])
-            final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
+            final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
             
             await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
                 [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"refresh_log_{log_filename}", color="primary"), create_btn("🔙 Bᴀᴄᴋ", cb="menu_logs", color="primary")]
@@ -1147,7 +1148,7 @@ async def cmd_delete_project(client: Client, message: Message):
 async def delete_file_cmd(client: Client, message: Message):
     user_id = message.from_user.id
     active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
+    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇ calculationᴇᴄᴛ.</b>")
     if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/deletefile [path/to/file]</code>")
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     rel_path = message.command[1]
@@ -1274,7 +1275,7 @@ async def check_logs(client: Client, message: Message):
     kb = InlineKeyboardMarkup([[create_btn("🔄 Rᴇғʀᴇsʜ Lᴏɢs", cb=f"refresh_log_{log_filename}", color="primary")]])
     header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
     log_body = safe_html_log(tail[-3800:])
-    final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
+    final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
     await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
@@ -1341,8 +1342,8 @@ async def remove_dir(client: Client, message: Message):
     dir_name = message.command[1]
     if dir_name in ["venv", ".git"] or ".." in dir_name: return await message.reply_text("❌ <b>Dᴇɴɪᴇᴅ.</b>")
     dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
-    if os.path.exists(dirpath) and os.path.isdir(dirpath):
-        shutil.rmtree(dirpath)
+    if os.path.exists(dir_path) and os.path.isdir(dir_path):
+        shutil.rmtree(dir_path)
         log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
         await message.reply_text(f"✅ <b><code>{dir_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
     else: await message.reply_text("❌ <b>Nᴏᴛ ғᴏᴜɴᴅ.</b>")
