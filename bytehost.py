@@ -173,7 +173,7 @@ async def handle_text_states(client: Client, message: Message):
         try:
             os.rename(old_path, new_path)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
-            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄssᴇssғᴜʟʟʏ!**")
+            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄᴄᴇssғᴜʟʟʏ!**")
         except Exception as e:
             await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
             
@@ -289,8 +289,12 @@ async def render_view_page(msg_or_cb, user_id):
     chunks = state["chunks"]
     rel_path = state["rel_path"]
     
-    text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n```python\n{safe_text(chunks[page])}\n
+    # Safely split string to prevent syntax errors in terminal editors
+    text = (
+        f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n"
+        f"```python\n{safe_text(chunks[page])}\n
 ```"
+    )
     
     kb = []
     nav_row = []
@@ -895,7 +899,9 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
         
         try:
-            await callback.message.edit_text(f"📜 **Lᴏɢs:** `{log_filename}`\n```log\n{safe_text(tail[-3800:])}\n```", reply_markup=InlineKeyboardMarkup([
+            # Safely formatted string to prevent copy/paste terminal errors
+            log_text = f"📜 **Lᴏɢs:** `{log_filename}`\n" + f"```log\n{safe_text(tail[-3800:])}\n```"
+            await callback.message.edit_text(log_text, reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"refresh_log_{log_filename}"), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_logs")]
             ]))
             await callback.answer("✅ Rᴇғʀᴇsʜᴇᴅ!")
@@ -1214,7 +1220,7 @@ async def send_input(client: Client, message: Message):
     
     target_process.stdin.write((input_text + "\n").encode('utf-8'))
     await target_process.stdin.drain()
-    await message.reply_text(f"⌨️ Sᴇɴᴛ ɪɴᴘᴜᴛ sᴜᴄssᴇssғᴜʟʟʏ.")
+    await message.reply_text(f"⌨️ Sᴇɴᴛ ɪɴᴘᴜᴛ sᴜᴄᴄᴇssғᴜʟʟʏ.")
 
 @app.on_message(filters.command("logs"))
 async def check_logs(client: Client, message: Message):
@@ -1232,8 +1238,11 @@ async def check_logs(client: Client, message: Message):
     tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
     
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
-    await message.reply_text(f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n```log\n{safe_text(tail[-3800:])}\n
-```", reply_markup=kb)
+    
+    # Safely formatted string to prevent copy/paste terminal errors
+    log_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n" + f"```log\n{safe_text(tail[-3800:])}\n
+```"
+    await message.reply_text(log_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
 async def export_project(client: Client, message: Message):
@@ -1351,7 +1360,10 @@ async def tree_cmd(client: Client, message: Message):
     if not active_proj_str: return await message.reply_text("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.")
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
-    await message.reply_text(f"🌳 **{proj_name}**\n```text\n{tree or '(Eᴍᴘᴛʏ)'}```")
+    
+    # Safely formatted string to prevent copy/paste terminal errors
+    tree_text = f"🌳 **{proj_name}**\n" + f"```text\n{tree or '(Eᴍᴘᴛʏ)'}\n```"
+    await message.reply_text(tree_text)
 
 # ==========================================
 # 9. COLLAB-AWARE FILE UPLOADS
