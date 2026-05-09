@@ -173,7 +173,7 @@ async def handle_text_states(client: Client, message: Message):
         try:
             os.rename(old_path, new_path)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
-            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄᴄᴇssғᴜʟʟʏ!**")
+            await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄssᴇssғᴜʟʟʏ!**")
         except Exception as e:
             await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
             
@@ -289,12 +289,10 @@ async def render_view_page(msg_or_cb, user_id):
     chunks = state["chunks"]
     rel_path = state["rel_path"]
     
-    # Safely split string to prevent syntax errors in terminal editors
-    text = (
-        f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n"
-        f"```python\n{safe_text(chunks[page])}\n
-```"
-    )
+    # 100% COPY-PASTE SAFE STRING BUILDING
+    header_text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n"
+    code_text = safe_text(chunks[page])
+    final_text = header_text + "```python\n" + code_text + "\n```"
     
     kb = []
     nav_row = []
@@ -305,11 +303,11 @@ async def render_view_page(msg_or_cb, user_id):
     
     if isinstance(msg_or_cb, CallbackQuery):
         if msg_or_cb.message.text:
-            await msg_or_cb.message.edit_text(text, reply_markup=InlineKeyboardMarkup(kb))
+            await msg_or_cb.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
         else:
-            await msg_or_cb.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+            await msg_or_cb.message.reply_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
     else:
-        await msg_or_cb.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        await msg_or_cb.reply_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
 
 # ==========================================
 # 3. ☁️ TELEGRAM CLOUD RESTORE & BACKUP
@@ -899,9 +897,13 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
         
         try:
-            # Safely formatted string to prevent copy/paste terminal errors
-            log_text = f"📜 **Lᴏɢs:** `{log_filename}`\n" + f"```log\n{safe_text(tail[-3800:])}\n```"
-            await callback.message.edit_text(log_text, reply_markup=InlineKeyboardMarkup([
+            # 100% COPY-PASTE SAFE STRING BUILDING
+            header_text = f"📜 **Lᴏɢs:** `{log_filename}`\n"
+            log_body = safe_text(tail[-3800:])
+            final_text = header_text + "```log\n" + log_body + "\n
+```"
+            
+            await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"refresh_log_{log_filename}"), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_logs")]
             ]))
             await callback.answer("✅ Rᴇғʀᴇsʜᴇᴅ!")
@@ -1178,7 +1180,7 @@ async def stop_process_cmd(client: Client, message: Message):
     if len(message.command) > 1:
         target = message.command[1]
         matches = [k for k in running_keys if k.endswith(f":{target}")]
-        if not matches: return await message.reply_text(f"❌ Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏᴄᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ `{target}`.")
+        if not matches: return await message.reply_text(f"❌ Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏssᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ `{target}`.")
         for m in matches:
             ACTIVE_PROCESSES[m].terminate()
             ACTIVE_PROCESSES.pop(m, None)
@@ -1239,10 +1241,12 @@ async def check_logs(client: Client, message: Message):
     
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
     
-    # Safely formatted string to prevent copy/paste terminal errors
-    log_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n" + f"```log\n{safe_text(tail[-3800:])}\n
-```"
-    await message.reply_text(log_text, reply_markup=kb)
+    # 100% COPY-PASTE SAFE STRING BUILDING
+    header_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n"
+    log_body = safe_text(tail[-3800:])
+    final_text = header_text + "```log\n" + log_body + "\n```"
+    
+    await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
 async def export_project(client: Client, message: Message):
@@ -1361,9 +1365,13 @@ async def tree_cmd(client: Client, message: Message):
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
     
-    # Safely formatted string to prevent copy/paste terminal errors
-    tree_text = f"🌳 **{proj_name}**\n" + f"```text\n{tree or '(Eᴍᴘᴛʏ)'}\n```"
-    await message.reply_text(tree_text)
+    # 100% COPY-PASTE SAFE STRING BUILDING
+    header_text = f"🌳 **{proj_name}**\n"
+    tree_body = tree or "(Eᴍᴘᴛʏ)"
+    final_text = header_text + "```text\n" + tree_body + "\n
+```"
+    
+    await message.reply_text(final_text)
 
 # ==========================================
 # 9. COLLAB-AWARE FILE UPLOADS
