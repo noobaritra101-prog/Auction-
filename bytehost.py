@@ -9,6 +9,7 @@ import json
 import psutil
 import platform
 import uuid
+import html
 from pyrogram import Client, filters, idle, StopPropagation, enums
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
 import db
@@ -36,7 +37,7 @@ app = Client(
     api_hash=API_HASH, 
     bot_token=BOT_TOKEN, 
     in_memory=True,
-    parse_mode=enums.ParseMode.HTML # Strict HTML parsing enabled
+    parse_mode=enums.ParseMode.HTML
 )
 
 # SYSTEM & RUN STATE TRACKING
@@ -62,8 +63,23 @@ if os.path.exists("backup_config.json"):
         with open("backup_config.json", "r") as f: BACKUP_INTERVAL_MINS = json.load(f).get("interval", 40)
     except Exception: pass
 
+
 # ==========================================
-# 0. FAST COLLABORATION & STATE MANAGERS
+# 0. SMART INLINE BUTTON WRAPPER
+# ==========================================
+def create_btn(text, cb=None, url=None, color="primary"):
+    """
+    Smart wrapper to future-proof Telegram's color updates. 
+    Accepts color="success"|"danger"|"primary" logically without crashing Pyrogram.
+    """
+    kwargs = {"text": text}
+    if url: kwargs["url"] = url
+    elif cb: kwargs["callback_data"] = cb
+    return InlineKeyboardButton(**kwargs)
+
+
+# ==========================================
+# 1. FAST COLLABORATION & STATE MANAGERS
 # ==========================================
 def get_collabs():
     if os.path.exists("collabs.json"):
@@ -107,7 +123,7 @@ def load_running_state():
     return {}
 
 # ==========================================
-# 1. MIDDLEWARE (MAINTENANCE & TEXT EDITOR)
+# 2. MIDDLEWARE (MAINTENANCE & TEXT EDITOR)
 # ==========================================
 @app.on_message(group=-2)
 async def maintenance_check_msg(client: Client, message: Message):
@@ -174,13 +190,13 @@ async def maintenance_check_cb(client: Client, callback: CallbackQuery):
         raise StopPropagation
 
 # ==========================================
-# 2. HELPER FUNCTIONS & BUG-FREE HTML PARSER
+# 3. HELPER FUNCTIONS & SAFE HTML PARSER
 # ==========================================
 def safe_html_log(text):
     """
     Replaces angle brackets with full-width unicode characters.
     This guarantees Pyrogram's HTML parser won't strip Python traceback modules 
-    like <module> while keeping the logs 100% perfectly readable.
+    like <module> while keeping the logs perfectly readable in Blockquotes.
     """
     if not text: return "(Empty)"
     return str(text).replace('<', '＜').replace('>', '＞').replace('&', '＆')
@@ -217,14 +233,14 @@ def get_file_icon(filename):
     return icons.get(ext, '📄')
 
 def get_maintenance_text():
-    status_icon = "🟢 <b>Enabled</b>" if MAINTENANCE_MODE else "🔴 <b>Disabled</b>"
+    status_icon = "Enabled" if MAINTENANCE_MODE else "Disabled"
     return (f"<u>ι Mᴏɴᴀʀᴄʜ 🪼</u>\n━━━━━━━━━━━━━━━━━━━━\n🔧 <b>Mᴀɪɴᴛᴇɴᴀɴᴄᴇ Sʏsᴛᴇᴍ</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             f"📡 <b>Sᴛᴀᴛᴜs</b>   • {status_icon}\n🔒 <b>Aᴄᴄᴇss</b>   • Aᴅᴍɪɴ Oɴʟʏ\n⚙️ <b>Sᴄʀɪᴘᴛs</b>   • Rᴜɴɴɪɴɢ\n━━━━━━━━━━━━━━━━━━━━")
 
 def get_maintenance_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🟢 Eɴᴀʙʟᴇ", callback_data="maint_enable"), InlineKeyboardButton("🔴 Dɪsᴀʙʟᴇ", callback_data="maint_disable")],
-        [InlineKeyboardButton("❌ Cʟᴏsᴇ", callback_data="maint_close")]
+        [create_btn("Enable", cb="maint_enable", color="success"), create_btn("Disable", cb="maint_disable", color="danger")],
+        [create_btn("Close", cb="maint_close", color="primary")]
     ])
 
 async def generate_dashboard_text(client: Client, view="system"):
@@ -246,7 +262,7 @@ async def generate_dashboard_text(client: Client, view="system"):
                     text += f" ├── 📂 {proj}/\n"
                     files = [f for f in os.listdir(os.path.join(user_dir, proj)) if f.endswith('.py')]
                     for file in files:
-                        status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else "⚪"
+                        status = "[Running]" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else "[Idle]"
                         text += f" │   └── {status} {file}\n"
             return text + "\n"
         content = await asyncio.to_thread(_get_files_content)
@@ -285,10 +301,10 @@ async def render_view_page(msg_or_cb, user_id):
     
     kb = []
     nav_row = []
-    if page > 0: nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data="view_prev"))
-    if page < len(chunks) - 1: nav_row.append(InlineKeyboardButton("Next ➡️", callback_data="view_next"))
+    if page > 0: nav_row.append(create_btn("⬅️ Prev", cb="view_prev", color="primary"))
+    if page < len(chunks) - 1: nav_row.append(create_btn("Next ➡️", cb="view_next", color="primary"))
     if nav_row: kb.append(nav_row)
-    kb.append([InlineKeyboardButton("❌ Close Viewer", callback_data="view_close")])
+    kb.append([create_btn("❌ Close Viewer", cb="view_close", color="danger")])
     
     if isinstance(msg_or_cb, CallbackQuery):
         if msg_or_cb.message.text: await msg_or_cb.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
@@ -297,7 +313,7 @@ async def render_view_page(msg_or_cb, user_id):
         await msg_or_cb.reply_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
 
 # ==========================================
-# 3. ☁️ TELEGRAM CLOUD RESTORE & BACKUP
+# 4. ☁️ TELEGRAM CLOUD RESTORE & BACKUP
 # ==========================================
 async def restore_system(client):
     try: msg = await client.send_message(ADMIN_IDS[0], "☁️ <b>Cʜᴇᴄᴋɪɴɢ ʙᴀᴄᴋᴜᴘs...</b>")
@@ -357,7 +373,7 @@ async def auto_backup_loop(client):
             await perform_backup(client)
 
 # ==========================================
-# 4. 🚨 HTML ANIMATED DEPLOYMENT & AUTO-HEAL
+# 5. 🚨 HTML ANIMATED DEPLOYMENT & AUTO-HEAL
 # ==========================================
 def get_recent_logs(project_dir):
     log_file_path = os.path.join(project_dir, "run.log")
@@ -433,7 +449,6 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
 
     log_collab_event(owner_id, proj_name, initiator_id, f"Started code execution: {rel_path}")
 
-    # --- HTML DEPLOYMENT ANIMATION SEQUENCE ---
     if action == "deploy": header = "⚙️ <b>𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧...</b>"
     elif action == "restart": header = "🔁 <b>𝗥𝗘𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧...</b>"
     else: header = "🔧 <b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗥𝗘𝗦𝗧𝗔𝗥𝗧...</b>"
@@ -496,13 +511,12 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         asyncio.create_task(read_stdout(process, client, chat_id, abs_project_dir, owner_id, rel_path, attempted_modules))
 
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Refresh Logs", callback_data="refresh_log_run.log"), InlineKeyboardButton("🔁 Restart", callback_data=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])],
-            [InlineKeyboardButton("🛑 Stop Process", callback_data=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64])]
+            [create_btn("🔄 Refresh Logs", cb="refresh_log_run.log", color="primary"), create_btn("🔁 Restart", cb=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64], color="primary")],
+            [create_btn("🛑 Stop Process", cb=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64], color="danger")]
         ])
         
         recent_log = get_recent_logs(abs_project_dir)
-        # Blockquote implemented correctly with safe HTML characters to prevent breaking.
-        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote>{safe_html_log(recent_log)}</blockquote>"
+        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote expandable>{safe_html_log(recent_log)}</blockquote>"
         await msg.edit_text(anim, reply_markup=keyboard)
 
     except Exception as e:
@@ -554,15 +568,15 @@ async def resume_active_processes(client):
 async def send_main_menu(msg_or_cb):
     user_id = msg_or_cb.from_user.id
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📁 Mʏ Pʀᴏᴊᴇᴄᴛs", callback_data="menu_projects"), InlineKeyboardButton("➕ Nᴇᴡ Pʀᴏᴊᴇᴄᴛ", callback_data="menu_new")],
-        [InlineKeyboardButton("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", callback_data="fm_.")],
-        [InlineKeyboardButton("🛑 Sᴛᴏᴘ Pʀᴏᴄᴇss", callback_data="menu_stop"), InlineKeyboardButton("📜 Vɪᴇᴡ Lᴏɢs", callback_data="menu_logs")],
-        [InlineKeyboardButton("📊 Sʏsᴛᴇᴍ Vɪᴛᴀʟs", callback_data="dash_sys"), InlineKeyboardButton("🆘 Hᴇʟᴘ", callback_data="menu_help")]
+        [create_btn("📁 Mʏ Pʀᴏᴊᴇᴄᴛs", cb="menu_projects", color="primary"), create_btn("➕ Nᴇᴡ Pʀᴏᴊᴇᴄᴛ", cb="menu_new", color="success")],
+        [create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="fm_.", color="primary")],
+        [create_btn("🛑 Sᴛᴏᴘ Pʀᴏᴄᴇss", cb="menu_stop", color="danger"), create_btn("📜 Vɪᴇᴡ Lᴏɢs", cb="menu_logs", color="primary")],
+        [create_btn("📊 Sʏsᴛᴇᴍ Vɪᴛᴀʟs", cb="dash_sys", color="primary"), create_btn("🆘 Hᴇʟᴘ", cb="menu_help", color="primary")]
     ])
     
     active = db.get_active_project(user_id)
     if active and "@" in active: active_display = f"🤝 {active.split('@')[1]} (Collab)"
-    else: active_display = active if active else "Nᴏɴᴇ"
+    else: active_display = active if active else "None"
         
     running = get_running_scripts(user_id)
     status = f"📊 Aᴄᴛɪᴠᴇ: <code>{active_display}</code>"
@@ -588,18 +602,18 @@ async def render_projects(client, message, user_id, is_cb=True):
     running = get_running_scripts(user_id)
     
     for proj in projects:
-        icon = "🟢 📁" if any(rs.startswith(f"{proj}/") for rs in running) else "📁"
-        row.append(InlineKeyboardButton(f"{icon} {proj}", callback_data=f"set_proj_{proj}"[:64]))
+        icon = "▶️ 📁" if any(rs.startswith(f"{proj}/") for rs in running) else "📁"
+        row.append(create_btn(f"{icon} {proj}", cb=f"set_proj_{proj}"[:64], color="primary"))
         if len(row) == 2: keyboard.append(row); row = []
     if row: keyboard.append(row); row = []
     
     for shared in shared_with_me:
         owner_str, proj = shared.split(":")
-        row.append(InlineKeyboardButton(f"🤝 {proj}", callback_data=f"set_proj_{owner_str}@{proj}"[:64]))
+        row.append(create_btn(f"🤝 {proj}", cb=f"set_proj_{owner_str}@{proj}"[:64], color="primary"))
         if len(row) == 2: keyboard.append(row); row = []
     if row: keyboard.append(row)
         
-    keyboard.append([InlineKeyboardButton("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", callback_data="menu_main")])
+    keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", cb="menu_main", color="primary")])
     active = db.get_active_project(user_id)
     text = f"🗂 <b>Wᴏʀᴋsᴘᴀᴄᴇ Sᴇʟᴇᴄᴛɪᴏɴ</b>\n🌟 Aᴄᴛɪᴠᴇ: <code>{active}</code>"
     await (message.edit_text if is_cb else message.reply_text)(text, reply_markup=InlineKeyboardMarkup(keyboard))
@@ -676,7 +690,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         for item in items:
             if item in ['venv', '__pycache__', '.git'] or (item.startswith('.') and not item.endswith('.session')): continue
             
-            # Hide collab audit log if solo
             if item == "collab_audit.log":
                 collabs = get_collabs()
                 if owner_id == user_id and not collabs.get(f"{owner_id}:{proj_name}"): continue
@@ -685,18 +698,18 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             is_dir = os.path.isdir(os.path.join(target_dir, item))
             
             icon = "📁" if is_dir else get_file_icon(item)
-            if not is_dir and f"{owner_id}:{proj_name}:{item_rel}" in ACTIVE_PROCESSES: icon = "🟢 " + icon
-            keyboard.append([InlineKeyboardButton(f"{icon} {item}", callback_data=f"{'fm' if is_dir else 'fl'}_{item_rel}"[:64])])
+            if not is_dir and f"{owner_id}:{proj_name}:{item_rel}" in ACTIVE_PROCESSES: icon = "▶️ " + icon
+            keyboard.append([create_btn(f"{icon} {item}", cb=f"{'fm' if is_dir else 'fl'}_{item_rel}"[:64], color="primary")])
                 
         if rel_path == ".": 
-            keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data="fm_mkdir_."), InlineKeyboardButton("👥 Cᴏʟʟᴀʙ Iɴғᴏ", callback_data="collab_info")])
-            keyboard.append([InlineKeyboardButton("🔙 Bᴀᴄᴋ ᴛᴏ Pʀᴏᴊᴇᴄᴛs", callback_data="menu_projects")]) 
+            keyboard.append([create_btn("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", cb="fm_mkdir_.", color="success"), create_btn("👥 Cᴏʟʟᴀʙ Iɴғᴏ", cb="collab_info", color="primary")])
+            keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Pʀᴏᴊᴇᴄᴛs", cb="menu_projects", color="primary")]) 
         else: 
-            keyboard.append([InlineKeyboardButton("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", callback_data=f"fm_mkdir_{rel_path}"[:64])])
+            keyboard.append([create_btn("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", cb=f"fm_mkdir_{rel_path}"[:64], color="success")])
             parent = os.path.dirname(rel_path) or "."
-            keyboard.append([InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{parent}"[:64]), InlineKeyboardButton("🗑 Dᴇʟᴇᴛᴇ Fᴏʟᴅᴇʀ", callback_data=f"deldir_{rel_path}"[:64])])
+            keyboard.append([create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{parent}"[:64], color="primary"), create_btn("🗑 Dᴇʟᴇᴛᴇ Fᴏʟᴅᴇʀ", cb=f"deldir_{rel_path}"[:64], color="danger")])
             
-        keyboard.append([InlineKeyboardButton("🏠 Mᴀɪɴ Mᴇɴᴜ", callback_data="menu_main")])
+        keyboard.append([create_btn("🏠 Mᴀɪɴ Mᴇɴᴜ", cb="menu_main", color="primary")])
         
         collab_tag = "🤝 Collab" if owner_id != user_id else "Personal"
         await callback.message.edit_text(f"📂 <b>Bʏᴛᴇ Hᴏsᴛ Exᴘʟᴏʀᴇʀ:</b> <code>{proj_name}/{rel_path}</code> ({collab_tag})", reply_markup=InlineKeyboardMarkup(keyboard))
@@ -713,23 +726,23 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         
         keyboard = []
         if process_key in ACTIVE_PROCESSES:
-            keyboard.append([InlineKeyboardButton("🛑 Sᴛᴏᴘ Fɪʟᴇ", callback_data=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64]), InlineKeyboardButton("🔁 Rᴇsᴛᴀʀᴛ", callback_data=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])])
+            keyboard.append([create_btn("🛑 Sᴛᴏᴘ Fɪʟᴇ", cb=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64], color="danger"), create_btn("🔁 Rᴇsᴛᴀʀᴛ", cb=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64], color="primary")])
         else:
-            keyboard.append([InlineKeyboardButton("▶️ Rᴜɴ Fɪʟᴇ", callback_data=f"run_file_{rel_path}"[:64])])
+            keyboard.append([create_btn("▶️ Rᴜɴ Fɪʟᴇ", cb=f"run_file_{rel_path}"[:64], color="success")])
             
         if rel_path.endswith("requirements.txt"):
-            keyboard.insert(0, [InlineKeyboardButton("📦 Install Deps", callback_data=f"req_inst_{rel_path}"[:64])])
+            keyboard.insert(0, [create_btn("📦 Install Deps", cb=f"req_inst_{rel_path}"[:64], color="success")])
 
         if rel_path == "collab_audit.log" and owner_id != user_id:
             keyboard.extend([
-                [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64])],
-                [InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
+                [create_btn("📖 View", cb=f"viewfl_{rel_path}"[:64], color="primary"), create_btn("📥 Download", cb=f"dlfl_{rel_path}"[:64], color="primary")],
+                [create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{os.path.dirname(rel_path) or '.'}"[:64], color="primary")]
             ])
         else:
             keyboard.extend([
-                [InlineKeyboardButton("📖 View", callback_data=f"viewfl_{rel_path}"[:64]), InlineKeyboardButton("✏️ Edit", callback_data=f"editfl_{rel_path}"[:64])],
-                [InlineKeyboardButton("🏷 Rename", callback_data=f"rnfl_{rel_path}"[:64]), InlineKeyboardButton("🗑 Dᴇʟᴇᴛᴇ", callback_data=f"delfl_{rel_path}"[:64])], 
-                [InlineKeyboardButton("📥 Download", callback_data=f"dlfl_{rel_path}"[:64]), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
+                [create_btn("📖 View", cb=f"viewfl_{rel_path}"[:64], color="primary"), create_btn("✏️ Edit", cb=f"editfl_{rel_path}"[:64], color="primary")],
+                [create_btn("🏷 Rename", cb=f"rnfl_{rel_path}"[:64], color="primary"), create_btn("🗑 Dᴇʟᴇᴛᴇ", cb=f"delfl_{rel_path}"[:64], color="danger")], 
+                [create_btn("📥 Download", cb=f"dlfl_{rel_path}"[:64], color="primary"), create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{os.path.dirname(rel_path) or '.'}"[:64], color="primary")]
             ])
         await callback.message.edit_text(f"📄 <b>Fɪʟᴇ:</b> <code>{rel_path}</code>\n\n<i>Cʜᴏᴏsᴇ ᴀɴ ᴀᴄᴛɪᴏɴ ʙᴇʟᴏᴡ:</i>", reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -828,8 +841,8 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         keyboard = []
         for k in running_keys:
             path = k.split(":", 2)[2]
-            keyboard.append([InlineKeyboardButton(f"🛑 Stop {path}", callback_data=f"kill_{owner_id}@{proj_name}:{path}"[:64])])
-        keyboard.append([InlineKeyboardButton("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", callback_data="menu_main")])
+            keyboard.append([create_btn(f"🛑 Stop {path}", cb=f"kill_{owner_id}@{proj_name}:{path}"[:64], color="danger")])
+        keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", cb="menu_main", color="primary")])
         await callback.message.edit_text("🛑 <b>Sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴄᴇss ᴛᴏ sᴛᴏᴘ:</b>", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("kill_"):
@@ -903,8 +916,8 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         if user_id not in ADMIN_IDS: return await callback.answer("❌ Admin Only", show_alert=True)
         view = "system" if "sys" in data else "files"
         try: await callback.message.edit_text(await generate_dashboard_text(client, view=view), reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("⚙️ Sʏsᴛᴇᴍ", callback_data="dash_sys"), InlineKeyboardButton("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", callback_data="dash_files")],
-            [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"dash_refresh_{view}")], [InlineKeyboardButton("🔙 Mᴀɪɴ Mᴇɴᴜ", callback_data="menu_main")]
+            [create_btn("⚙️ Sʏsᴛᴇᴍ", cb="dash_sys", color="primary"), create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="dash_files", color="primary")],
+            [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"dash_refresh_{view}", color="primary")], [create_btn("🔙 Mᴀɪɴ Mᴇɴᴜ", cb="menu_main", color="primary")]
         ]))
         except: pass
 
@@ -912,9 +925,9 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         active_proj_str = db.get_active_project(user_id)
         if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
         await callback.message.edit_text("📜 <b>Sᴇʟᴇᴄᴛ Lᴏɢ Tʏᴘᴇ:</b>", reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📜 System Log (run.log)", callback_data="refresh_log_run.log")],
-            [InlineKeyboardButton("🤝 Collab Audit Logs", callback_data="refresh_log_collab_audit.log")],
-            [InlineKeyboardButton("🔙 Menu", callback_data="menu_main")]
+            [create_btn("📜 System Log (run.log)", cb="refresh_log_run.log", color="primary")],
+            [create_btn("🤝 Collab Audit Logs", cb="refresh_log_collab_audit.log", color="primary")],
+            [create_btn("🔙 Menu", cb="menu_main", color="primary")]
         ]))
 
     elif data.startswith("refresh_log_"):
@@ -930,10 +943,10 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         try:
             header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
             log_body = safe_html_log(tail[-3800:])
-            final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
+            final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
             
             await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"refresh_log_{log_filename}"), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_logs")]
+                [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"refresh_log_{log_filename}", color="primary"), create_btn("🔙 Bᴀᴄᴋ", cb="menu_logs", color="primary")]
             ]))
             await callback.answer("✅ Rᴇғʀᴇsʜᴇᴅ!")
         except: await callback.answer("⚠️ Nᴏ ɴᴇᴡ ʟᴏɢs.", show_alert=False)
@@ -964,7 +977,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
                 "🛑 <code>/admin_stop [uid] [proj] [file]</code>\n"
                 "🗑 <code>/admin_deleteproj [uid] [proj]</code>"
             )
-        await callback.message.edit_text(txt, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_main")]]))
+        await callback.message.edit_text(txt, reply_markup=InlineKeyboardMarkup([[create_btn("🔙 Bᴀᴄᴋ", cb="menu_main", color="primary")]]))
 
     elif data.startswith("set_proj_"):
         db.set_active_project(user_id, data.split("set_proj_")[1])
@@ -995,7 +1008,7 @@ async def set_backup_cmd(client: Client, message: Message):
 @app.on_message(filters.command(["dashboard", "stats"]) & filters.user(ADMIN_IDS))
 async def cloud_os_dashboard(client: Client, message: Message):
     msg = await message.reply_text("🔄 Fetching System Vitals...")
-    await msg.edit_text(await generate_dashboard_text(client, "system"), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Sʏsᴛᴇᴍ", callback_data="dash_sys"), InlineKeyboardButton("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", callback_data="dash_files")], [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data="dash_refresh_system")]]))
+    await msg.edit_text(await generate_dashboard_text(client, "system"), reply_markup=InlineKeyboardMarkup([[create_btn("⚙️ Sʏsᴛᴇᴍ", cb="dash_sys", color="primary"), create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="dash_files", color="primary")], [create_btn("🔄 Rᴇғʀᴇsʜ", cb="dash_refresh_system", color="primary")]]))
 
 @app.on_message(filters.command("broadcast") & filters.user(ADMIN_IDS))
 async def admin_broadcast(client: Client, message: Message):
@@ -1079,7 +1092,7 @@ async def add_collab(client: Client, message: Message):
     invite_id = uuid.uuid4().hex[:8]
     PENDING_INVITES[invite_id] = {"collab_id": collab_id, "owner_id": user_id, "proj_name": proj_name}
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Accept", callback_data=f"collab_acc_{invite_id}"), InlineKeyboardButton("❌ Reject", callback_data=f"collab_rej_{invite_id}")]
+        [create_btn("✅ Accept", cb=f"collab_acc_{invite_id}", color="success"), create_btn("❌ Reject", cb=f"collab_rej_{invite_id}", color="danger")]
     ])
     try:
         await client.send_message(collab_id, f"🤝 <b>Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴᴠɪᴛᴇ!</b>\n\nUsᴇʀ <code>{user_id}</code> ʜᴀs ɪɴᴠɪᴛᴇᴅ ʏᴏᴜ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇɪʀ ᴡᴏʀᴋsᴘᴀᴄᴇ: <code>{proj_name}</code>.", reply_markup=kb)
@@ -1212,8 +1225,8 @@ async def stop_process_cmd(client: Client, message: Message):
     keyboard = []
     for k in running_keys:
         path = k.split(":", 2)[2]
-        keyboard.append([InlineKeyboardButton(f"🛑 Stop {path}", callback_data=f"kill_{owner_id}@{proj_name}:{path}"[:64])])
-    keyboard.append([InlineKeyboardButton("🔙 Cᴀɴᴄᴇʟ", callback_data="menu_main")])
+        keyboard.append([create_btn(f"🛑 Stop {path}", cb=f"kill_{owner_id}@{proj_name}:{path}"[:64], color="danger")])
+    keyboard.append([create_btn("🔙 Cᴀɴᴄᴇʟ", cb="menu_main", color="primary")])
     await message.reply_text("🛑 <b>Sᴇʟᴇᴄᴛ ᴘʀᴏᴄᴇss ᴛᴏ sᴛᴏᴘ:</b>", reply_markup=InlineKeyboardMarkup(keyboard))
 
 @app.on_message(filters.command("input"))
@@ -1258,10 +1271,10 @@ async def check_logs(client: Client, message: Message):
     with open(log_file, "r", encoding="utf-8") as f: lines = f.readlines()
     tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
     
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
+    kb = InlineKeyboardMarkup([[create_btn("🔄 Rᴇғʀᴇsʜ Lᴏɢs", cb=f"refresh_log_{log_filename}", color="primary")]])
     header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
     log_body = safe_html_log(tail[-3800:])
-    final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
+    final_text = f"{header_text}<blockquote expandable>{log_body}</blockquote>"
     await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
@@ -1328,7 +1341,7 @@ async def remove_dir(client: Client, message: Message):
     dir_name = message.command[1]
     if dir_name in ["venv", ".git"] or ".." in dir_name: return await message.reply_text("❌ <b>Dᴇɴɪᴇᴅ.</b>")
     dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
-    if os.path.exists(dir_path) and os.path.isdir(dir_path):
+    if os.path.exists(dirpath) and os.path.isdir(dirpath):
         shutil.rmtree(dirpath)
         log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
         await message.reply_text(f"✅ <b><code>{dir_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
