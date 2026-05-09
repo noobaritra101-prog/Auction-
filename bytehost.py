@@ -10,6 +10,7 @@ import psutil
 import platform
 import uuid
 import html
+import ast
 from pyrogram import Client, filters, idle, StopPropagation, enums
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
 import db
@@ -241,24 +242,44 @@ async def generate_dashboard_text(client: Client, view="system"):
     content = ""
     
     if view == "files":
-        def _get_files_content():
-            text = "📂 <b>Nᴇᴛᴡᴏʀᴋ Fɪʟᴇ Aʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ</b>\n━━━━━━━━━━━━━━━━━━\n"
-            users = db.get_all_users()
-            if not users: return text + "<i>(No active projects)</i>\n\n"
+        text = "📂 <b>Nᴇᴛᴡᴏʀᴋ Fɪʟᴇ Aʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ</b>\n━━━━━━━━━━━━━━━━━━\n"
+        users = db.get_all_users()
+        if not users: 
+            content = text + "<i>(No active projects)</i>\n\n"
+        else:
             for u_id in users:
                 user_dir = get_user_dir(u_id)
                 if not os.path.exists(user_dir): continue
                 projects = [f for f in os.listdir(user_dir) if os.path.isdir(os.path.join(user_dir, f))]
                 if not projects: continue
-                text += f"👤 <a href='tg://user?id={u_id}'>User {u_id}</a>\n"
+                
+                # Try fetching the actual Telegram name of the User
+                try:
+                    u_obj = await client.get_users(int(u_id))
+                    u_name = html.escape(u_obj.first_name or f"User {u_id}")
+                except Exception:
+                    u_name = f"User {u_id}"
+                    
+                text += f"👤 <a href='tg://user?id={u_id}'>{u_name}</a>\n"
+                
                 for proj in projects:
                     text += f" ├── 📂 {proj}/\n"
-                    files = [f for f in os.listdir(os.path.join(user_dir, proj)) if f.endswith('.py')]
-                    for file in files:
-                        status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else "📄"
+                    proj_path = os.path.join(user_dir, proj)
+                    
+                    all_files = []
+                    # Recursively map all files in the project directory
+                    for root, _, files in os.walk(proj_path):
+                        if 'venv' in root or '__pycache__' in root or '.git' in root: continue
+                        for f in files:
+                            if not f.startswith('.'):
+                                rel_path = os.path.relpath(os.path.join(root, f), proj_path)
+                                all_files.append(rel_path)
+                                
+                    all_files.sort()
+                    for file in all_files:
+                        status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else get_file_icon(file)
                         text += f" │   └── {status} {file}\n"
-            return text + "\n"
-        content = await asyncio.to_thread(_get_files_content)
+            content = text + "\n"
 
     elif view == "system":
         active_deployments = len([k for k, p in ACTIVE_PROCESSES.items() if p.returncode is None])
@@ -404,6 +425,13 @@ async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path,
                     proc = await asyncio.create_subprocess_shell(f"{pip_bin} install {pkg}")
                     await proc.wait()
                     
+                    # Persist automatically installed module into requirements.txt
+                    try:
+                        req_p = os.path.join(project_dir, "requirements.txt")
+                        mode = "a" if os.path.exists(req_p) else "w"
+                        with open(req_p, mode) as f: f.write(f"\n{pkg}")
+                    except Exception: pass
+                    
                     anim = f"⚙️ <u><b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b></u>\n└─ missing module detected: <code>{pkg}</code>\n└─ resolving packages ✓\n\n🔁 <b>Restarting script...</b>"
                     await msg.edit_text(anim)
                     
@@ -461,6 +489,46 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         await asyncio.sleep(0.3)
         
         req_path = os.path.join(abs_project_dir, "requirements.txt")
+        
+        # --- AUTO-GENERATE requirements.txt if missing ---
+        if not os.path.exists(req_path) and action != "autoheal":
+            anim += "📄 <b>𝗔𝗨𝗧𝗢-𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗜𝗡𝗚 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧𝗦...</b>\n"
+            await msg.edit_text(anim)
+            try:
+                try: stdlib = set(sys.stdlib_module_names)
+                except AttributeError: stdlib = {'os', 'sys', 'time', 'datetime', 'json', 're', 'math', 'random', 'asyncio', 'logging', 'sqlite3', 'threading', 'socket', 'urllib', 'hashlib', 'pathlib', 'collections', 'itertools', 'typing', 'subprocess', 'shutil', 'base64'}
+                
+                imports = set()
+                for root, _, files in os.walk(abs_project_dir):
+                    if 'venv' in root or '__pycache__' in root or '.git' in root: continue
+                    for file in files:
+                        if file.endswith('.py'):
+                            try:
+                                with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
+                                    tree = ast.parse(f.read())
+                                    for node in ast.walk(tree):
+                                        if isinstance(node, ast.Import):
+                                            for n in node.names: imports.add(n.name.split('.')[0])
+                                        elif isinstance(node, ast.ImportFrom):
+                                            if node.module: imports.add(node.module.split('.')[0])
+                            except Exception: pass
+                
+                pkg_map = {"dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml", "PIL": "Pillow", "telebot": "pyTelegramBotAPI"}
+                final_reqs = [pkg_map.get(imp, imp) for imp in imports if imp not in stdlib and not imp.startswith('_')]
+                
+                if final_reqs:
+                    with open(req_path, "w") as f: f.write("\n".join(final_reqs))
+                    anim += "└─ generated successfully ✓\n\n"
+                else:
+                    anim += "└─ no external dependencies detected ✓\n\n"
+                await msg.edit_text(anim)
+                await asyncio.sleep(0.3)
+            except Exception as e:
+                anim += f"└─ ⚠️ Auto-generation failed.\n└─ 💡 <b>Suggest:</b> Please create requirements.txt manually and upload.\n\n"
+                await msg.edit_text(anim)
+                await asyncio.sleep(0.5)
+
+        # Proceed to install requirements.txt if present
         if os.path.exists(req_path) and action != "autoheal":
             anim += "📡 <b>𝗙𝗘𝗧𝗖𝗛𝗜𝗡𝗚 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧𝗦...</b>\n└─ installing dependencies...\n"
             await msg.edit_text(anim)
