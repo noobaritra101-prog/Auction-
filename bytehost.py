@@ -37,9 +37,6 @@ app = Client(
     api_hash=API_HASH, 
     bot_token=BOT_TOKEN, 
     in_memory=True
-    # To unlock the true 2GB Pyrogram limit, uncomment below and point to your local API server:
-    # workdir=".",
-    # test_mode=False,
 )
 
 # SYSTEM & RUN STATE TRACKING
@@ -123,7 +120,6 @@ async def maintenance_check_msg(client: Client, message: Message):
 @app.on_message(filters.text & filters.private, group=-1)
 async def handle_text_states(client: Client, message: Message):
     user_id = message.from_user.id
-    
     if user_id in EDIT_STATES:
         if message.text.startswith("/"):
             if message.text.strip().lower() == "/cancel":
@@ -134,15 +130,12 @@ async def handle_text_states(client: Client, message: Message):
                 del EDIT_STATES[user_id]
                 await message.reply_text("🚫 **Eᴅɪᴛ ᴀʙᴏʀᴛᴇᴅ ᴅᴜᴇ ᴛᴏ ᴄᴏᴍᴍᴀɴᴅ ᴇxᴇᴄᴜᴛɪᴏɴ.**")
                 return
-                
         state = EDIT_STATES[user_id]
         try:
             with open(state["path"], "w", encoding="utf-8") as f: f.write(message.text)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Edited code in: {state['rel_path']}")
             await message.reply_text(f"✅ **Fɪʟᴇ `{state['rel_path']}` sᴀᴠᴇᴅ!**")
-        except Exception as e:
-            await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
-            
+        except Exception as e: await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
         del EDIT_STATES[user_id]
         raise StopPropagation
 
@@ -156,27 +149,21 @@ async def handle_text_states(client: Client, message: Message):
                 del RENAME_STATES[user_id]
                 await message.reply_text("🚫 **Rᴇɴᴀᴍᴇ ᴀʙᴏʀᴛᴇᴅ ᴅᴜᴇ ᴛᴏ ᴄᴏᴍᴍᴀɴᴅ ᴇxᴇᴄᴜᴛɪᴏɴ.**")
                 return
-        
         state = RENAME_STATES.pop(user_id)
         old_path = state["path"]
         new_name = message.text.strip()
-        
         if "/" in new_name or "\\" in new_name or ".." in new_name:
             await message.reply_text("❌ **Iɴᴠᴀʟɪᴅ ғɪʟᴇ ɴᴀᴍᴇ.**")
             raise StopPropagation
-            
         new_path = os.path.join(os.path.dirname(old_path), new_name)
         if os.path.exists(new_path):
             await message.reply_text("❌ **Fɪʟᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs!**")
             raise StopPropagation
-            
         try:
             os.rename(old_path, new_path)
             log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
             await message.reply_text(f"✅ **Rᴇɴᴀᴍᴇᴅ ᴛᴏ `{new_name}` sᴜᴄssᴇssғᴜʟʟʏ!**")
-        except Exception as e:
-            await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
-            
+        except Exception as e: await message.reply_text(f"❌ **Eʀʀᴏʀ:**\n`{e}`")
         raise StopPropagation
 
 @app.on_callback_query(group=-1)
@@ -187,7 +174,7 @@ async def maintenance_check_cb(client: Client, callback: CallbackQuery):
         raise StopPropagation
 
 # ==========================================
-# 2. HELPER FUNCTIONS & FAST AI ENGINE
+# 2. HELPER FUNCTIONS
 # ==========================================
 def safe_text(text):
     if text is None: return ""
@@ -289,7 +276,6 @@ async def render_view_page(msg_or_cb, user_id):
     chunks = state["chunks"]
     rel_path = state["rel_path"]
     
-    # 100% COPY-PASTE SAFE STRING BUILDING (Using chr(10) instead of \n literals)
     header_text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)}){chr(10)}"
     code_text = safe_text(chunks[page])
     final_text = header_text + "```python" + chr(10) + code_text + chr(10) + "```"
@@ -370,7 +356,7 @@ async def auto_backup_loop(client):
             await perform_backup(client)
 
 # ==========================================
-# 4. 🚨 TRULY SILENT AUTO-HEALING ENGINE
+# 4. 🚨 ANIMATED DEPLOYMENT & AUTO-HEAL
 # ==========================================
 async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path, attempted_modules):
     process_key = f"{owner_id}:{os.path.basename(project_dir)}:{rel_path}"
@@ -394,15 +380,18 @@ async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path,
                     pkg_map = {"dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml", "PIL": "Pillow", "telebot": "pyTelegramBotAPI"}
                     pkg = pkg_map.get(module, module)
                     
-                    msg = await client.send_message(chat_id, f"🔧 **Aᴜᴛᴏ-Hᴇᴀʟ:** Iɴsᴛᴀʟʟɪɴɢ `{pkg}`...")
+                    msg = await client.send_message(chat_id, f"📡 𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...\n└─ missing module detected: `{pkg}`\n└─ installing dependencies...")
                     proc = await asyncio.create_subprocess_shell(f"{pip_bin} install {pkg}")
                     await proc.wait()
                     
-                    await msg.edit_text(f"✅ `{pkg}` ɪɴsᴛᴀʟʟᴇᴅ! Rᴇsᴛᴀʀᴛɪɴɢ sᴄʀɪᴘᴛ...")
+                    await msg.edit_text(f"📡 𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...\n└─ missing module detected: `{pkg}`\n└─ resolving packages ✓\n\n🔁 Restarting script...")
                     if process.returncode is None:
                         process.terminate()
                         await process.wait() 
-                    asyncio.create_task(start_process(client, chat_id, chat_id, rel_path, attempted_modules))
+                    
+                    await asyncio.sleep(0.5)
+                    await msg.delete()
+                    asyncio.create_task(start_process(client, chat_id, chat_id, rel_path, attempted_modules, action="autoheal"))
                     return 
         except asyncio.TimeoutError:
             if process.returncode is not None: break 
@@ -413,10 +402,7 @@ async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path,
         ACTIVE_PROCESSES.pop(process_key, None)
         save_running_state() 
 
-# ==========================================
-# 5. SMART DYNAMIC RUN & RESTART
-# ==========================================
-async def start_process(client, chat_id, initiator_id, rel_path, attempted_modules=None):
+async def start_process(client, chat_id, initiator_id, rel_path, attempted_modules=None, action="deploy"):
     if attempted_modules is None: attempted_modules = set()
     
     active_proj_str = db.get_active_project(initiator_id)
@@ -434,42 +420,83 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
 
     log_collab_event(owner_id, proj_name, initiator_id, f"Started code execution: {rel_path}")
 
-    venv_dir = os.path.join(abs_project_dir, "venv")
-    if not os.path.exists(venv_dir):
-        msg = await client.send_message(chat_id, "⚙️ Gᴇɴᴇʀᴀᴛɪɴɢ Vɪʀᴛᴜᴀʟ Eɴᴠɪʀᴏɴᴍᴇɴᴛ...")
-        await (await asyncio.create_subprocess_shell(f"python3 -m venv {venv_dir}")).wait()
-        await msg.delete()
-
-    # --- 1.2 GB RAM LIMITER (LINUX ONLY) ---
-    def enforce_ram_limit():
-        if HAS_RESOURCE:
-            try:
-                # 1.2 GB converted into bytes
-                max_bytes = int(1.2 * 1024 * 1024 * 1024)
-                resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
-            except Exception:
-                pass
-    # ---------------------------------------
-
-    # Launch Subprocess with Memory Limiter enabled
-    process = await asyncio.create_subprocess_exec(
-        os.path.join(venv_dir, "bin", "python"), "-u", rel_path,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        cwd=abs_project_dir,
-        preexec_fn=enforce_ram_limit if HAS_RESOURCE else None 
-    )
+    # --- DEPLOYMENT ANIMATION SEQUENCE ---
+    if action == "deploy": header = "⚙️ 𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧..."
+    elif action == "restart": header = "🔁 𝗥𝗘𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧..."
+    else: header = "🔧 𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗥𝗘𝗦𝗧𝗔𝗥𝗧..."
+        
+    anim = f"{header}\n\n📦 𝗖𝗥𝗘𝗔𝗧𝗜𝗡𝗚 𝗩𝗜𝗥𝗧𝗨𝗔𝗟 𝗘𝗡𝗩𝗜𝗥𝗢𝗡𝗠𝗘𝗡𝗧...\n"
+    msg = await client.send_message(chat_id, anim)
     
-    ACTIVE_PROCESSES[process_key] = process
-    RUNNING_SCRIPTS[process_key] = f"{proj_name}/{rel_path}"
-    save_running_state() 
-    asyncio.create_task(read_stdout(process, client, chat_id, abs_project_dir, owner_id, rel_path, attempted_modules))
+    venv_dir = os.path.join(abs_project_dir, "venv")
+    pip_bin = os.path.join(venv_dir, "bin", "pip")
+    
+    try:
+        if not os.path.exists(venv_dir):
+            await (await asyncio.create_subprocess_shell(f"python3 -m venv {venv_dir}")).wait()
+            
+        anim += "└─ venv initialized ✓\n\n"
+        await msg.edit_text(anim)
+        await asyncio.sleep(0.3)
+        
+        # Checking Requirements - Immensely speeds up deployment 
+        req_path = os.path.join(abs_project_dir, "requirements.txt")
+        if os.path.exists(req_path) and action != "autoheal":
+            anim += "📡 𝗙𝗘𝗧𝗖𝗛𝗜𝗡𝗚 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧𝗦...\n└─ installing dependencies...\n"
+            await msg.edit_text(anim)
+            
+            req_proc = await asyncio.create_subprocess_shell(f"{pip_bin} install -r {req_path}")
+            await req_proc.wait()
+            
+            anim += "└─ resolving packages ✓\n\n"
+            await msg.edit_text(anim)
+            await asyncio.sleep(0.3)
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data="refresh_log_run.log"), InlineKeyboardButton("🔁 Rᴇsᴛᴀʀᴛ", callback_data=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])],
-        [InlineKeyboardButton("🛑 Sᴛᴏᴘ Pʀᴏᴄᴇss", callback_data=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64])]
-    ])
-    collab_tag = "🤝 (Collab Workspace)" if owner_id != initiator_id else ""
-    await client.send_message(chat_id, f"▶️ **Rᴜɴɴɪɴɢ:** `{proj_name}/{rel_path}` {collab_tag}\n*Sɪʟᴇɴᴛ Mᴏᴅᴇ Aᴄᴛɪᴠᴇ. Vɪᴇᴡ ʟᴏɢs ᴛᴏ ᴍᴏɴɪᴛᴏʀ.*", reply_markup=keyboard)
+        anim += "🛠️ 𝗖𝗥𝗘𝗔𝗧𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...\n"
+        await msg.edit_text(anim)
+        await asyncio.sleep(0.3)
+
+        # --- RAM LIMITER (LINUX ONLY) ---
+        def enforce_ram_limit():
+            if HAS_RESOURCE:
+                try:
+                    max_bytes = int(1.2 * 1024 * 1024 * 1024)
+                    resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
+                except Exception: pass
+
+        process = await asyncio.create_subprocess_exec(
+            os.path.join(venv_dir, "bin", "python"), "-u", rel_path,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            cwd=abs_project_dir,
+            preexec_fn=enforce_ram_limit if HAS_RESOURCE else None 
+        )
+        
+        anim += "└─ container boot sequence started ✓\n\n"
+        await msg.edit_text(anim)
+        
+        # Verify if process died instantly (e.g., Syntax Error)
+        await asyncio.sleep(1.0) 
+        if process.returncode is not None:
+            anim += f"❌ 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟\n└─ Process crashed instantly (Code: {process.returncode}). View logs to debug."
+            return await msg.edit_text(anim)
+
+        ACTIVE_PROCESSES[process_key] = process
+        RUNNING_SCRIPTS[process_key] = f"{proj_name}/{rel_path}"
+        save_running_state() 
+        asyncio.create_task(read_stdout(process, client, chat_id, abs_project_dir, owner_id, rel_path, attempted_modules))
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh Logs", callback_data="refresh_log_run.log"), InlineKeyboardButton("🔁 Restart", callback_data=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])],
+            [InlineKeyboardButton("🛑 Stop Process", callback_data=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64])]
+        ])
+        collab_tag = "🤝 (Collab Workspace)" if owner_id != initiator_id else ""
+        
+        anim += f"🚀 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓\n\n▶️ **Running:** `{proj_name}/{rel_path}` {collab_tag}\n*Silent Mode Active. View logs to monitor.*"
+        await msg.edit_text(anim, reply_markup=keyboard)
+
+    except Exception as e:
+        anim += f"\n❌ 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟\n└─ Error: `{e}`"
+        await msg.edit_text(anim)
 
 async def restart_process(client, chat_id, initiator_id, active_proj_str, rel_path):
     owner_id, proj_name = resolve_project_owner(initiator_id, active_proj_str)
@@ -481,13 +508,10 @@ async def restart_process(client, chat_id, initiator_id, active_proj_str, rel_pa
         RUNNING_SCRIPTS.pop(process_key, None)
     
     log_collab_event(owner_id, proj_name, initiator_id, f"Restarted code execution: {rel_path}")
-    msg = await client.send_message(chat_id, f"🔁 **Rᴇsᴛᴀʀᴛɪɴɢ** `{rel_path}`...")
-    await asyncio.sleep(1)
-    await msg.delete()
     
     prev_active = db.get_active_project(initiator_id)
     db.set_active_project(initiator_id, active_proj_str)
-    await start_process(client, chat_id, initiator_id, rel_path)
+    await start_process(client, chat_id, initiator_id, rel_path, action="restart")
     db.set_active_project(initiator_id, prev_active)
 
 # ==========================================
@@ -637,7 +661,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         active_proj_str = db.get_active_project(user_id)
         if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
         
-        USER_CWD[user_id] = rel_path # Tracks current path for correct file uploads
+        USER_CWD[user_id] = rel_path 
             
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
         target_dir = os.path.join(get_project_dir(owner_id, proj_name), rel_path) if rel_path != "." else get_project_dir(owner_id, proj_name)
@@ -683,7 +707,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         else:
             keyboard.append([InlineKeyboardButton("▶️ Rᴜɴ Fɪʟᴇ", callback_data=f"run_file_{rel_path}"[:64])])
             
-        # Add Install Deps button dynamically if it's a requirements file
         if rel_path.endswith("requirements.txt"):
             keyboard.insert(0, [InlineKeyboardButton("📦 Install Deps", callback_data=f"req_inst_{rel_path}"[:64])])
 
@@ -700,7 +723,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             ])
         await callback.message.edit_text(f"📄 **Fɪʟᴇ:** `{rel_path}`\n\nCʜᴏᴏsᴇ ᴀɴ ᴀᴄᴛɪᴏɴ ʙᴇʟᴏᴡ:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-    # MANUAL DEPENDENCY INSTALLER BUTTON
     elif data.startswith("req_inst_"):
         rel_path = data.split("req_inst_")[1]
         active_proj_str = db.get_active_project(user_id)
@@ -713,7 +735,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         await (await asyncio.create_subprocess_shell(f"{venv_pip} install -r {req_path}")).wait()
         await msg.edit_text("✅ Dependencies installed!")
 
-    # FILE VIEWER & EDITOR (With Pagination)
+    # FILE VIEWER & EDITOR 
     elif data.startswith("viewfl_"):
         rel_path = data.split("viewfl_")[1]
         active_proj_str = db.get_active_project(user_id)
@@ -741,10 +763,8 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
             del VIEW_STATES[user_id]
             return await callback.message.delete()
         
-        if data == "view_prev" and state["page"] > 0:
-            state["page"] -= 1
-        elif data == "view_next" and state["page"] < len(state["chunks"]) - 1:
-            state["page"] += 1
+        if data == "view_prev" and state["page"] > 0: state["page"] -= 1
+        elif data == "view_next" and state["page"] < len(state["chunks"]) - 1: state["page"] += 1
             
         await render_view_page(callback, user_id)
 
@@ -753,8 +773,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         active_proj_str = db.get_active_project(user_id)
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
         
-        if rel_path == "collab_audit.log" and owner_id != user_id:
-            return await callback.answer("❌ Cᴀɴɴᴏᴛ ᴇᴅɪᴛ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
+        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Cᴀɴɴᴏᴛ ᴇᴅɪᴛ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
             
         filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         if not os.path.exists(filepath): return await callback.answer("File not found.", show_alert=True)
@@ -774,8 +793,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         active_proj_str = db.get_active_project(user_id)
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
         
-        if rel_path == "collab_audit.log" and owner_id != user_id:
-            return await callback.answer("❌ Cᴀɴɴᴏᴛ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
+        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Cᴀɴɴᴏᴛ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
             
         filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         RENAME_STATES[user_id] = {"path": filepath, "rel_path": rel_path, "owner_id": owner_id, "proj_name": proj_name}
@@ -790,7 +808,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
     # STANDARD FILE ACTIONS
     elif data.startswith("run_file_"):
         await callback.message.delete()
-        await start_process(client, callback.message.chat.id, user_id, data.split("run_file_")[1])
+        await start_process(client, callback.message.chat.id, user_id, data.split("run_file_")[1], action="deploy")
         
     elif data.startswith("rst_"):
         parts = data.split("rst_")[1].split(":")
@@ -816,13 +834,26 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         parts = data.split("_", 1)[1].split(":")
         owner_id, proj_name = resolve_project_owner(user_id, parts[0])
         process_key = f"{owner_id}:{proj_name}:{parts[1]}"
+        
         if process_key in ACTIVE_PROCESSES:
+            # STOP ANIMATION
+            anim = "🛑 𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...\n"
+            await callback.message.edit_text(anim)
+            await asyncio.sleep(0.3)
+            anim += "└─ sending termination signals...\n"
+            await callback.message.edit_text(anim)
+            
             ACTIVE_PROCESSES[process_key].terminate()
             ACTIVE_PROCESSES.pop(process_key, None)
             RUNNING_SCRIPTS.pop(process_key, None)
             save_running_state()
             log_collab_event(owner_id, proj_name, user_id, f"Stopped execution: {parts[1]}")
-            await callback.answer(f"🛑 Sᴛᴏᴘᴘᴇᴅ {parts[1]}")
+            
+            await asyncio.sleep(0.3)
+            anim += "└─ process killed ✓\n\n📴 𝗦𝗧𝗢𝗣𝗣𝗘𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟𝗟𝗬 ✓"
+            await callback.message.edit_text(anim)
+            await asyncio.sleep(1.5)
+            
             callback.data = "menu_main"
             await handle_callbacks(client, callback)
         else: await callback.answer("⚠️ Nᴏᴛ ʀᴜɴɴɪɴɢ.", show_alert=True)
@@ -832,8 +863,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         active_proj_str = db.get_active_project(user_id)
         owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
         
-        if rel_path == "collab_audit.log" and owner_id != user_id:
-            return await callback.answer("❌ Oɴʟʏ ᴛʜᴇ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴛʜɪs.", show_alert=True)
+        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Oɴʟʏ ᴛʜᴇ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴛʜɪs.", show_alert=True)
             
         filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
         if os.path.exists(filepath):
@@ -897,7 +927,6 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
         
         try:
-            # 100% COPY-PASTE SAFE STRING BUILDING
             header_text = f"📜 **Lᴏɢs:** `{log_filename}`{chr(10)}"
             log_body = safe_text(tail[-3800:])
             final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "```"
@@ -948,8 +977,7 @@ async def start_cmd(client: Client, message: Message): await send_main_menu(mess
 
 # -- ADMIN COMMANDS --
 @app.on_message(filters.command("maintenance") & filters.user(ADMIN_IDS))
-async def cmd_maintenance(client: Client, message: Message):
-    await message.reply_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
+async def cmd_maintenance(client: Client, message: Message): await message.reply_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
 
 @app.on_message(filters.command("backup") & filters.user(ADMIN_IDS))
 async def manual_backup_cmd(client: Client, message: Message):
@@ -1034,13 +1062,11 @@ async def view_collabs(client: Client, message: Message):
     key = f"{owner_id}:{proj_name}"
     collab_users = collabs.get(key, [])
     
-    text = f"👥 **Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴғᴏ:** `{proj_name}`\n━━━━━━━━━━━━━━━━━━━━\n"
-    text += f"👑 **Oᴡɴᴇʀ:** `{owner_id}`\n\n"
+    text = f"👥 **Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴғᴏ:** `{proj_name}`\n━━━━━━━━━━━━━━━━━━━━\n👑 **Oᴡɴᴇʀ:** `{owner_id}`\n\n"
     if collab_users:
         text += "🤝 **Cᴏʟʟᴀʙᴏʀᴀᴛᴏʀs:**\n"
         for cu in collab_users: text += f" ├─ `{cu}`\n"
     else: text += "*(No collaborators added)*\n"
-        
     await message.reply_text(text)
 
 @app.on_message(filters.command("addcollab"))
@@ -1052,8 +1078,7 @@ async def add_collab(client: Client, message: Message):
     try: collab_id = int(message.command[2])
     except ValueError: return await message.reply_text("❌ Iɴᴠᴀʟɪᴅ Usᴇʀ ID.")
         
-    if not os.path.exists(get_project_dir(user_id, proj_name)): 
-        return await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
+    if not os.path.exists(get_project_dir(user_id, proj_name)): return await message.reply_text("❌ Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.")
         
     invite_id = uuid.uuid4().hex[:8]
     PENDING_INVITES[invite_id] = {"collab_id": collab_id, "owner_id": user_id, "proj_name": proj_name}
@@ -1062,12 +1087,11 @@ async def add_collab(client: Client, message: Message):
         [InlineKeyboardButton("✅ Accept", callback_data=f"collab_acc_{invite_id}"),
          InlineKeyboardButton("❌ Reject", callback_data=f"collab_rej_{invite_id}")]
     ])
-    
     try:
         await client.send_message(collab_id, f"🤝 **Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴᴠɪᴛᴇ!**\n\nUsᴇʀ `{user_id}` ʜᴀs ɪɴᴠɪᴛᴇᴅ ʏᴏᴜ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇɪʀ ᴡᴏʀᴋsᴘᴀᴄᴇ: `{proj_name}`.", reply_markup=kb)
         await message.reply_text(f"⏳ Iɴᴠɪᴛᴀᴛɪᴏɴ sᴇɴᴛ ᴛᴏ `{collab_id}` ᴘᴇɴᴅɪɴɢ ᴀᴄᴄᴇᴘᴛᴀɴᴄᴇ.")
     except Exception as e:
-        await message.reply_text(f"❌ Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ (Bᴏᴛ ʙʟᴏᴄᴋᴇᴅ ᴏʀ ɴᴏᴛ sᴛᴀʀᴛᴇᴅ ʙʏ ᴜsᴇʀ):\n`{e}`")
+        await message.reply_text(f"❌ Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ:\n`{e}`")
 
 @app.on_message(filters.command("remcollab"))
 async def rem_collab(client: Client, message: Message):
@@ -1123,8 +1147,7 @@ async def delete_file_cmd(client: Client, message: Message):
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     rel_path = message.command[1]
     
-    if rel_path == "collab_audit.log" and user_id != owner_id:
-        return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
+    if rel_path == "collab_audit.log" and user_id != owner_id: return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
         
     filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
     if os.path.exists(filepath):
@@ -1156,7 +1179,7 @@ async def clone_repo(client: Client, message: Message):
 
 @app.on_message(filters.command("run"))
 async def run_project(client: Client, message: Message):
-    await start_process(client, message.chat.id, message.from_user.id, message.command[1] if len(message.command) > 1 else "main.py")
+    await start_process(client, message.chat.id, message.from_user.id, message.command[1] if len(message.command) > 1 else "main.py", action="deploy")
 
 @app.on_message(filters.command("restart"))
 async def restart_cmd(client: Client, message: Message):
@@ -1180,13 +1203,23 @@ async def stop_process_cmd(client: Client, message: Message):
         target = message.command[1]
         matches = [k for k in running_keys if k.endswith(f":{target}")]
         if not matches: return await message.reply_text(f"❌ Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏᴄᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ `{target}`.")
+        
+        # STOP ANIMATION
+        msg = await message.reply_text("🛑 𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...\n")
+        await asyncio.sleep(0.3)
+        anim = "🛑 𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...\n└─ sending termination signals...\n"
+        await msg.edit_text(anim)
+        
         for m in matches:
             ACTIVE_PROCESSES[m].terminate()
             ACTIVE_PROCESSES.pop(m, None)
             RUNNING_SCRIPTS.pop(m, None)
         save_running_state()
         log_collab_event(owner_id, proj_name, user_id, f"Stopped execution: {target}")
-        return await message.reply_text(f"🛑 Sᴛᴏᴘᴘᴇᴅ `{target}`.")
+        
+        await asyncio.sleep(0.3)
+        anim += "└─ process killed ✓\n\n📴 𝗦𝗧𝗢𝗣𝗣𝗘𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟𝗟𝗬 ✓"
+        return await msg.edit_text(anim)
         
     keyboard = []
     for k in running_keys:
@@ -1239,12 +1272,9 @@ async def check_logs(client: Client, message: Message):
     tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
     
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
-    
-    # 100% COPY-PASTE SAFE STRING BUILDING
     header_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:{chr(10)}"
     log_body = safe_text(tail[-3800:])
     final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "```"
-    
     await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
@@ -1283,9 +1313,7 @@ async def rename_item(client: Client, message: Message):
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     old_name, new_name = message.command[1], message.command[2]
     
-    if old_name == "collab_audit.log" and owner_id != user_id:
-        return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
-        
+    if old_name == "collab_audit.log" and owner_id != user_id: return await message.reply_text("❌ Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.")
     if ".." in old_name or ".." in new_name: return await message.reply_text("❌ Iɴᴠᴀʟɪᴅ ᴘᴀᴛʜ.")
     
     project_dir = get_project_dir(owner_id, proj_name)
@@ -1353,7 +1381,6 @@ async def myfiles_cmd(client: Client, message: Message):
             self.data = "fm_."
             self.from_user = usr
         async def answer(self, *args, **kwargs): pass
-        
     await handle_callbacks(client, MockCallback(bot_msg, message.from_user))
 
 @app.on_message(filters.command("tree"))
@@ -1364,11 +1391,9 @@ async def tree_cmd(client: Client, message: Message):
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
     tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
     
-    # 100% COPY-PASTE SAFE STRING BUILDING
     header_text = f"🌳 **{proj_name}**{chr(10)}"
     tree_body = tree or "(Eᴍᴘᴛʏ)"
     final_text = header_text + "```text" + chr(10) + tree_body + chr(10) + "```"
-    
     await message.reply_text(final_text)
 
 # ==========================================
@@ -1376,27 +1401,19 @@ async def tree_cmd(client: Client, message: Message):
 # ==========================================
 @app.on_message(filters.document & filters.private)
 async def handle_file_upload(client: Client, message: Message):
-    # --- 500 MB LIMIT CHECK ---
-    MAX_FILE_SIZE = 500 * 1024 * 1024 # 500 MB in bytes
-    if message.document.file_size > MAX_FILE_SIZE:
-        return await message.reply_text("❌ **Upload Denied:** File exceeds the 500 MB limit.")
-    # --------------------------
+    MAX_FILE_SIZE = 500 * 1024 * 1024 
+    if message.document.file_size > MAX_FILE_SIZE: return await message.reply_text("❌ **Upload Denied:** File exceeds the 500 MB limit.")
 
     user_id = message.from_user.id
     active_proj_str = db.get_active_project(user_id)
     if not active_proj_str: return await message.reply_text("❌ Sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴊᴇᴄᴛ ᴏʀ ᴡᴏʀᴋsᴘᴀᴄᴇ ғɪʀsᴛ!")
     
     owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    
-    # Grab the current directory the user is looking at in the file manager
     cwd = USER_CWD.get(user_id, ".") 
     target_dir = os.path.join(get_project_dir(owner_id, proj_name), cwd)
-    
-    # Ensure the folder exists before saving
     os.makedirs(target_dir, exist_ok=True)
     
     path = os.path.join(target_dir, message.document.file_name)
-    
     msg = await message.reply_text("📥 Dᴏᴡɴʟᴏᴀᴅɪɴɢ...")
     await message.download(path)
     if path.endswith(".zip"):
@@ -1407,10 +1424,8 @@ async def handle_file_upload(client: Client, message: Message):
         
     log_collab_event(owner_id, proj_name, user_id, f"Uploaded file: {message.document.file_name} to {cwd}")
     
-    if cwd == ".":
-        await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ ʀᴏᴏᴛ: `{proj_name}`")
-    else:
-        await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ғᴏʟᴅᴇʀ: `{proj_name}/{cwd}`")
+    if cwd == ".": await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ ʀᴏᴏᴛ: `{proj_name}`")
+    else: await msg.edit_text(f"✅ Sᴀᴠᴇᴅ ᴛᴏ ғᴏʟᴅᴇʀ: `{proj_name}/{cwd}`")
 
 # ==========================================
 # 10. STARTUP
@@ -1433,8 +1448,6 @@ async def main_startup():
     ])
     print("✅ Byte Host Cloud OS Active! Editor, Collab, & Auto-Heal Engine Running.")
     asyncio.create_task(auto_backup_loop(app))
-    
-    # 🔄 AUTO-RESUME PREVIOUSLY RUNNING SCRIPTS
     await resume_active_processes(app)
 
 if __name__ == "__main__":
