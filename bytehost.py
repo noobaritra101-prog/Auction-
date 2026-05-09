@@ -190,7 +190,7 @@ async def maintenance_check_cb(client: Client, callback: CallbackQuery):
 # 3. HELPER FUNCTIONS & SAFE HTML PARSER
 # ==========================================
 def safe_html_log(text):
-    """ Uses standard html escaping to protect blockquotes from breaking. """
+    """ Uses standard html escaping to protect elements from breaking. """
     if not text: return "(Empty)"
     return html.escape(str(text))
 
@@ -509,7 +509,7 @@ async def start_process(client, chat_id, initiator_id, rel_path, attempted_modul
         ])
         
         recent_log = get_recent_logs(abs_project_dir)
-        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<blockquote>{safe_html_log(recent_log)}</blockquote>"
+        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<pre><code class='language-bash'>{safe_html_log(recent_log)}</code></pre>"
         await msg.edit_text(anim, reply_markup=keyboard)
 
     except Exception as e:
@@ -963,7 +963,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         try:
             header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
             log_body = safe_html_log(tail[-3800:])
-            final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
+            final_text = f"{header_text}<pre><code class='language-bash'>{log_body}</code></pre>"
             
             await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
                 [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"refresh_log_{log_filename}"), create_btn("🔙 Bᴀᴄᴋ", cb="menu_logs")]
@@ -1296,7 +1296,7 @@ async def check_logs(client: Client, message: Message):
     kb = InlineKeyboardMarkup([[create_btn("🔄 Rᴇғʀᴇsʜ Lᴏɢs", cb=f"refresh_log_{log_filename}")]])
     header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
     log_body = safe_html_log(tail[-3800:])
-    final_text = f"{header_text}<blockquote>{log_body}</blockquote>"
+    final_text = f"{header_text}<pre><code class='language-bash'>{log_body}</code></pre>"
     await message.reply_text(final_text, reply_markup=kb)
 
 @app.on_message(filters.command(["export", "backup_proj", "download"]))
@@ -1364,7 +1364,7 @@ async def remove_dir(client: Client, message: Message):
     if dir_name in ["venv", ".git"] or ".." in dir_name: return await message.reply_text("❌ <b>Dᴇɴɪᴇᴅ.</b>")
     dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
     if os.path.exists(dir_path) and os.path.isdir(dir_path):
-        shutil.rmtree(dir_path)
+        shutil.rmtree(dirpath)
         log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
         await message.reply_text(f"✅ <b><code>{dir_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
     else: await message.reply_text("❌ <b>Nᴏᴛ ғᴏᴜɴᴅ.</b>")
