@@ -292,8 +292,7 @@ async def render_view_page(msg_or_cb, user_id):
     # 100% COPY-PASTE SAFE STRING BUILDING (Using chr(10) instead of \n literals)
     header_text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)}){chr(10)}"
     code_text = safe_text(chunks[page])
-    final_text = header_text + "```python" + chr(10) + code_text + chr(10) + "
-```"
+    final_text = header_text + "```python" + chr(10) + code_text + chr(10) + "```"
     
     kb = []
     nav_row = []
@@ -880,7 +879,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
 
     elif data == "menu_logs":
         active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇ calculation!", show_alert=True)
+        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
         await callback.message.edit_text("📜 **Sᴇʟᴇᴄᴛ Lᴏɢ Tʏᴘᴇ:**", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📜 System Log (run.log)", callback_data="refresh_log_run.log")],
             [InlineKeyboardButton("🤝 Collab Audit Logs", callback_data="refresh_log_collab_audit.log")],
@@ -1244,8 +1243,7 @@ async def check_logs(client: Client, message: Message):
     # 100% COPY-PASTE SAFE STRING BUILDING
     header_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:{chr(10)}"
     log_body = safe_text(tail[-3800:])
-    final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "
-```"
+    final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "```"
     
     await message.reply_text(final_text, reply_markup=kb)
 
@@ -1323,7 +1321,7 @@ async def remove_dir(client: Client, message: Message):
     
     dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
     if os.path.exists(dir_path) and os.path.isdir(dir_path):
-        shutil.rmtree(dirpath)
+        shutil.rmtree(dir_path)
         log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
         await message.reply_text(f"✅ `{dir_name}` ᴅᴇʟᴇᴛᴇᴅ.")
     else: await message.reply_text("❌ Nᴏᴛ ғᴏᴜɴᴅ.")
