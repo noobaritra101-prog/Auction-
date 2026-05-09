@@ -289,10 +289,11 @@ async def render_view_page(msg_or_cb, user_id):
     chunks = state["chunks"]
     rel_path = state["rel_path"]
     
-    # 100% COPY-PASTE SAFE STRING BUILDING
-    header_text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)})\n"
+    # 100% COPY-PASTE SAFE STRING BUILDING (Using chr(10) instead of \n literals)
+    header_text = f"📖 **{rel_path}** (Page {page+1}/{len(chunks)}){chr(10)}"
     code_text = safe_text(chunks[page])
-    final_text = header_text + "```python\n" + code_text + "\n```"
+    final_text = header_text + "```python" + chr(10) + code_text + chr(10) + "
+```"
     
     kb = []
     nav_row = []
@@ -879,7 +880,7 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
 
     elif data == "menu_logs":
         active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
+        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇ calculation!", show_alert=True)
         await callback.message.edit_text("📜 **Sᴇʟᴇᴄᴛ Lᴏɢ Tʏᴘᴇ:**", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📜 System Log (run.log)", callback_data="refresh_log_run.log")],
             [InlineKeyboardButton("🤝 Collab Audit Logs", callback_data="refresh_log_collab_audit.log")],
@@ -898,10 +899,9 @@ async def handle_callbacks(client: Client, callback: CallbackQuery):
         
         try:
             # 100% COPY-PASTE SAFE STRING BUILDING
-            header_text = f"📜 **Lᴏɢs:** `{log_filename}`\n"
+            header_text = f"📜 **Lᴏɢs:** `{log_filename}`{chr(10)}"
             log_body = safe_text(tail[-3800:])
-            final_text = header_text + "```log\n" + log_body + "\n
-```"
+            final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "```"
             
             await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ", callback_data=f"refresh_log_{log_filename}"), InlineKeyboardButton("🔙 Bᴀᴄᴋ", callback_data="menu_logs")]
@@ -1180,7 +1180,7 @@ async def stop_process_cmd(client: Client, message: Message):
     if len(message.command) > 1:
         target = message.command[1]
         matches = [k for k in running_keys if k.endswith(f":{target}")]
-        if not matches: return await message.reply_text(f"❌ Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏssᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ `{target}`.")
+        if not matches: return await message.reply_text(f"❌ Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏᴄᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ `{target}`.")
         for m in matches:
             ACTIVE_PROCESSES[m].terminate()
             ACTIVE_PROCESSES.pop(m, None)
@@ -1242,9 +1242,10 @@ async def check_logs(client: Client, message: Message):
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rᴇғʀᴇsʜ Lᴏɢs", callback_data=f"refresh_log_{log_filename}")]])
     
     # 100% COPY-PASTE SAFE STRING BUILDING
-    header_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:\n"
+    header_text = f"📜 **Lᴏɢs ғᴏʀ** `{log_filename}`:{chr(10)}"
     log_body = safe_text(tail[-3800:])
-    final_text = header_text + "```log\n" + log_body + "\n```"
+    final_text = header_text + "```log" + chr(10) + log_body + chr(10) + "
+```"
     
     await message.reply_text(final_text, reply_markup=kb)
 
@@ -1366,10 +1367,9 @@ async def tree_cmd(client: Client, message: Message):
     tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
     
     # 100% COPY-PASTE SAFE STRING BUILDING
-    header_text = f"🌳 **{proj_name}**\n"
+    header_text = f"🌳 **{proj_name}**{chr(10)}"
     tree_body = tree or "(Eᴍᴘᴛʏ)"
-    final_text = header_text + "```text\n" + tree_body + "\n
-```"
+    final_text = header_text + "```text" + chr(10) + tree_body + chr(10) + "```"
     
     await message.reply_text(final_text)
 
