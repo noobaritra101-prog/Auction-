@@ -1,1537 +1,2948 @@
-import os
-import sys
-import shutil
+"""
+Cloud Runner Panel - aiogram 3.31+ edition.
+
+Uses Telegram Rich Messages (Bot API 10.1+): headings 1-6, tables, quotes, footers,
+checklists, collapsible blocks - and coloured inline buttons (Bot API 9.4+ `style`).
+Colour rules: blue = navigation/primary, green = run/create/confirm-safe, red = stop/delete.
+"""
+from __future__ import annotations
+
 import asyncio
-import zipfile
-import re
-import time
-import json 
-import psutil
+import contextlib
+import hashlib
+import json
+import logging
+import os
 import platform
-import uuid
-import html
-import ast
-from pyrogram import Client, filters, idle, StopPropagation, enums
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand
-import db
+import re
+import shutil
+import signal
+import sqlite3
+import sys
+import threading
+import time
+import zipfile
+from collections import OrderedDict
 
-# RAM Limiter logic (Only works on Linux/Unix VPS environments)
-try:
-    import resource
-    HAS_RESOURCE = True
-except ImportError:
-    HAS_RESOURCE = False
-
-# --- CONFIGURATION & STATE ---
-API_ID = "26759620"        
-API_HASH = "e5c2cfff7011b7fee949ed8293bafde8"    
-BOT_TOKEN = "8711300190:AAFJDUtVRfFK6kLeJ6pLA820Oz_1Oa4XuQw" 
-ADMIN_IDS = [5716292610]        
-
-# 🚨 CLOUD BACKUP CHANNEL 🚨
-BACKUP_CHANNEL_ID = "@main_group_for_backup"
-
-# Initialize Client
-app = Client(
-    "ByteHostBot", 
-    api_id=API_ID, 
-    api_hash=API_HASH, 
-    bot_token=BOT_TOKEN, 
-    in_memory=True,
-    parse_mode=enums.ParseMode.HTML
+import aiogram  # noqa: E402
+import psutil  # noqa: E402
+from aiogram import Bot, Dispatcher, F, Router  # noqa: E402
+from aiogram.client.default import DefaultBotProperties  # noqa: E402
+from aiogram.client.session.aiohttp import AiohttpSession  # noqa: E402
+from aiogram.client.telegram import TelegramAPIServer  # noqa: E402
+from aiogram.enums import ParseMode  # noqa: E402
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter  # noqa: E402
+from aiogram.filters import Command, CommandObject  # noqa: E402
+from aiogram.filters.callback_data import CallbackData  # noqa: E402
+from aiogram.fsm.context import FSMContext  # noqa: E402
+from aiogram.fsm.state import State, StatesGroup  # noqa: E402
+from aiogram.types import (  # noqa: E402
+    BotCommand, CallbackQuery, ErrorEvent, FSInputFile, InlineKeyboardButton,
+    InlineKeyboardMarkup, Message,
 )
 
-# SYSTEM & RUN STATE TRACKING
+import richui as ui  # noqa: E402
+from richui import Raw, Rich, code, esc, mention  # noqa: E402
+
+log = logging.getLogger("runner")
+
+# ============================================================================ #
+# SETTINGS - values below are the defaults; an environment variable of the same name overrides them
+#   BOT_TOKEN          required  token from @BotFather
+#   ADMIN_IDS          optional  comma-separated Telegram user ids (admin commands)
+#   ALLOWED_USERS      optional  comma-separated ids; empty = everyone may use the bot
+#   BACKUP_CHANNEL_ID  optional  channel for cloud backups; empty = cloud backup is off
+#   LOCAL_API          optional  local Bot API server URL, e.g. http://127.0.0.1:8081
+# ============================================================================ #
+def _env_ids(name: str) -> set[int]:
+    return {int(x) for x in re.split(r"[,\s]+", os.environ.get(name, "")) if x.lstrip("-").isdigit()}
+
+
+API_ID = os.environ.get("API_ID") or "26759620"                          # not used by aiogram (only for Telethon/Pyrogram scripts)
+API_HASH = os.environ.get("API_HASH") or "e5c2cfff7011b7fee949ed8293bafde8"
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "8711300190:AAFJDUtVRfFK6kLeJ6pLA820Oz_1Oa4XuQw").strip()
+ADMIN_IDS: set[int] = _env_ids("ADMIN_IDS") or {5716292610}      # admins: /backup, /dashboard, /broadcast
+ALLOWED_USERS: set[int] = _env_ids("ALLOWED_USERS")
+BACKUP_CHANNEL_ID = (os.environ.get("BACKUP_CHANNEL_ID") or "@main_group_for_backup").strip()
+BACKUP_INTERVAL_H = 12                           # hours between auto-backups
+RESTORE_MODE = "auto"                            # auto = only on a fresh VPS | always | never
+LOCAL_API = os.environ.get("LOCAL_API", "").strip()
+BASE_DIR = "projects"
+STATE_FILE = "active_runs.json"
+MB = 1024 * 1024
+MAX_UPLOAD = (2000 if LOCAL_API else 50) * MB          # Bot API: 50 MB up
+MAX_DOWNLOAD = (2000 if LOCAL_API else 20) * MB        # Bot API: 20 MB down
+BACKUP_PART = max(1, min(MAX_UPLOAD, MAX_DOWNLOAD) - MB)   # backups bigger than this are split into parts (<20 MB each)
+BACKUP_MAGIC = "CRBK1"                                    # first line of the pinned manifest of a multi-part backup
+MANUAL_RESTORE = "restore_manual.zip"                     # drop a full backup zip here (scp) to restore without Telegram
+PAGE = 20
+HIDDEN = {"venv", "__pycache__", ".git"}
+KEEP_HIDDEN_EXT = (".session", ".session-journal", ".env")
+LOG_MAX_BYTES = 2 * MB                           # a run.log above this is trimmed ...
+LOG_KEEP = 256 * 1024                            # ... down to its last 256 KB (newest lines are kept)
+PIP_CACHE = os.path.expanduser("~/.cache/pip")
+PIP_ENV = {"PIP_NO_CACHE_DIR": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_PROGRESS_BAR": "off"}
+RESUME_GAP_S = 3                                 # boot: pause between auto-resumed scripts
+RESUME_MAX_CPU = 80                              # boot: wait for CPU below this % before launching the next script
+RESUME_MIN_FREE_MB = 200                         # boot: ...and for at least this much available RAM
+MAX_SCRIPT_MB = 0                                # memory guard: stop a script above this RSS (0 = off, e.g. 512)
+
+if not BOT_TOKEN:
+    sys.exit("BOT_TOKEN is empty. Set it in the SETTINGS block or export BOT_TOKEN=... and start again.")
+
+session = AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API, is_local=True)) if LOCAL_API else None
+bot = Bot(
+    BOT_TOKEN, session=session,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
+)
+dp = Dispatcher()
+router = Router(name="runner")
+dp.include_router(router)
+
+# ============================================================================ #
+# DATABASE (sqlite, built in - replaces the old py)
+#   users : every user that ever talked to the bot + their active project
+#   cache : short-lived key/value store (button tokens, user names)
+# ============================================================================ #
+DB_FILE = "runner_panel.db"
+_DB_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _db():
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=30)
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def setup_db() -> None:
+    with _db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, active_project TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, expires REAL)")
+        c.execute("DELETE FROM cache WHERE expires IS NOT NULL AND expires < ?", (time.time(),))
+
+
+def get_all_users() -> list[int]:
+    with _db() as c:
+        return [row[0] for row in c.execute("SELECT user_id FROM users")]
+
+
+def get_active_project(user_id):
+    with _db() as c:
+        row = c.execute("SELECT active_project FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return row[0] if row else None
+
+
+def set_active_project(user_id, project_name) -> None:
+    with _db() as c:
+        if project_name is None:
+            c.execute("UPDATE users SET active_project = NULL WHERE user_id = ?", (user_id,))
+        else:
+            c.execute("INSERT INTO users (user_id, active_project) VALUES (?, ?) "
+                      "ON CONFLICT(user_id) DO UPDATE SET active_project = excluded.active_project",
+                      (user_id, project_name))
+
+
+def touch_user(user_id) -> None:
+    with _db() as c:
+        c.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+
+
+def cache_get(key: str):
+    with _db() as c:
+        row = c.execute("SELECT value, expires FROM cache WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        if row[1] is not None and row[1] < time.time():
+            c.execute("DELETE FROM cache WHERE key = ?", (key,))
+            return None
+        return row[0]
+
+
+def cache_set(key: str, value: str, ttl: float | None = None) -> None:
+    expires = time.time() + ttl if ttl else None
+    with _db() as c:
+        c.execute("INSERT INTO cache (key, value, expires) VALUES (?, ?, ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
+                  (key, value, expires))
+
+
+def backup_to(path: str) -> None:
+    """Consistent snapshot of the live database (safe while the bot is running)."""
+    with _DB_LOCK:
+        src, dst = sqlite3.connect(DB_FILE, timeout=30), sqlite3.connect(path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
+
+async def aget_all_users(): return await asyncio.to_thread(get_all_users)
+async def aget_active_project(user_id): return await asyncio.to_thread(get_active_project, user_id)
+async def aset_active_project(user_id, project_name): return await asyncio.to_thread(set_active_project, user_id, project_name)
+async def atouch_user(user_id): return await asyncio.to_thread(touch_user, user_id)
+async def acache_get(key): return await asyncio.to_thread(cache_get, key)
+async def acache_set(key, value, ttl=None): return await asyncio.to_thread(cache_set, key, value, ttl)
+
+
+setup_db()
+
+
+# ============================================================================ #
+# STATE
+# ============================================================================ #
 BOT_START_TIME = time.time()
-ACTIVE_PROCESSES = {} 
-RUNNING_SCRIPTS = {} 
-EDIT_STATES = {} 
-RENAME_STATES = {} 
-VIEW_STATES = {}
-PENDING_INVITES = {}
-USER_CWD = {} 
-BASE_DIR = "./projects"
-MAINTENANCE_MODE = False
+ACTIVE_PROCESSES: dict[str, asyncio.subprocess.Process] = {}   # "uid:project:rel" -> process
+RUNNING_SCRIPTS: dict[str, str] = {}                           # key -> "project/rel"
+STARTING: set[str] = set()
+START_TIMES: dict[str, float] = {}
+TASKS: set[asyncio.Task] = set()                               # strong refs: tasks can't be GC'd mid-run
+SHUTTING_DOWN = False
 
-psutil.cpu_percent(interval=None)
 
-# --- BACKUP CONFIGURATION ---
-BACKUP_INTERVAL_MINS = 40
-LAST_BACKUP_TIME = time.time()
+def spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+    return task
 
-if os.path.exists("backup_config.json"):
+
+PENDING_RESUME: dict[str, str] = {}                            # scripts waiting for their turn after a reboot
+
+
+def save_running_state() -> None:
+    state = {**PENDING_RESUME, **RUNNING_SCRIPTS}       # pending ones stay saved if the bot dies mid-boot
     try:
-        with open("backup_config.json", "r") as f: BACKUP_INTERVAL_MINS = json.load(f).get("interval", 40)
-    except Exception: pass
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, STATE_FILE)           # atomic: never leaves a half-written file
+    except Exception as exc:
+        log.error("Error saving running state: %s", exc)
 
 
-# ==========================================
-# 0. SMART INLINE BUTTON WRAPPER
-# ==========================================
-def create_btn(text, cb=None, url=None):
-    """ Standard Inline Button without colors to prevent UI crashes """
-    kwargs = {"text": text}
-    if url: kwargs["url"] = url
-    elif cb: kwargs["callback_data"] = cb
-    return InlineKeyboardButton(**kwargs)
-
-
-# ==========================================
-# 1. FAST COLLABORATION & STATE MANAGERS
-# ==========================================
-def get_collabs():
-    if os.path.exists("collabs.json"):
-        try:
-            with open("collabs.json", "r") as f: return json.load(f)
-        except Exception: pass
-    return {}
-
-def save_collabs(data):
-    with open("collabs.json", "w") as f: json.dump(data, f)
-
-def resolve_project_owner(user_id, active_proj_string):
-    if active_proj_string and "@" in active_proj_string:
-        owner_id, proj = active_proj_string.split("@", 1)
-        return int(owner_id), proj
-    return user_id, active_proj_string
-
-def get_user_dir(user_id): return os.path.join(BASE_DIR, f"user_{user_id}")
-def get_project_dir(owner_id, project_name): return os.path.join(get_user_dir(owner_id), project_name)
-
-def log_collab_event(owner_id, proj_name, action_user, action_desc):
-    log_path = os.path.join(get_project_dir(owner_id, proj_name), "collab_audit.log")
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+def load_running_state() -> dict:
     try:
-        role = "Owner" if int(owner_id) == int(action_user) else "Collaborator"
-        with open(log_path, "a", encoding="utf-8") as f: 
-            f.write(f"[{timestamp}] {role} {action_user}: {action_desc}\n")
-    except Exception: pass
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
-def save_running_state():
-    state = {str(k): v for k, v in RUNNING_SCRIPTS.items()}
-    try:
-        with open("active_runs.json", "w") as f: json.dump(state, f)
-    except Exception: pass
 
-def load_running_state():
-    if os.path.exists("active_runs.json"):
-        try:
-            with open("active_runs.json", "r") as f: return json.load(f)
-        except Exception: pass
-    return {}
+# ============================================================================ #
+# HELPERS
+# ============================================================================ #
+def user_dir(uid) -> str: return os.path.join(BASE_DIR, f"user_{uid}")
+def project_dir(uid, proj) -> str: return os.path.join(user_dir(uid), proj)
+def venv_python(pdir) -> str: return os.path.abspath(os.path.join(pdir, "venv", "bin", "python"))
 
-# ==========================================
-# 2. MIDDLEWARE (MAINTENANCE & TEXT EDITOR)
-# ==========================================
-@app.on_message(group=-2)
-async def maintenance_check_msg(client: Client, message: Message):
-    global MAINTENANCE_MODE
-    if MAINTENANCE_MODE and message.from_user and message.from_user.id not in ADMIN_IDS:
-        if (message.text and message.text.startswith("/")) or message.document:
-            await message.reply_text("⚠️ <b>Mᴀɪɴᴛᴇɴᴀɴᴄᴇ Mᴏᴅᴇ ɪs ᴀᴄᴛɪᴠᴇ.</b>\nBʏᴛᴇ Hᴏsᴛ ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴜɴᴅᴇʀɢᴏɪɴɢ ᴜᴘᴅᴀᴛᴇs.")
-        raise StopPropagation
 
-@app.on_message(filters.text & filters.private, group=-1)
-async def handle_text_states(client: Client, message: Message):
-    user_id = message.from_user.id
-    if user_id in EDIT_STATES:
-        if message.text.startswith("/"):
-            if message.text.strip().lower() == "/cancel":
-                del EDIT_STATES[user_id]
-                await message.reply_text("🚫 <b>Eᴅɪᴛ Cᴀɴᴄᴇʟᴇᴅ.</b>")
-                raise StopPropagation
-            else:
-                del EDIT_STATES[user_id]
-                await message.reply_text("🚫 <b>Eᴅɪᴛ ᴀʙᴏʀᴛᴇᴅ ᴅᴜᴇ ᴛᴏ ᴄᴏᴍᴍᴀɴᴅ ᴇxᴇᴄᴜᴛɪᴏɴ.</b>")
-                return
-        state = EDIT_STATES[user_id]
-        try:
-            with open(state["path"], "w", encoding="utf-8") as f: f.write(message.text)
-            log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Edited code in: {state['rel_path']}")
-            await message.reply_text(f"✅ <b>Fɪʟᴇ <code>{state['rel_path']}</code> sᴀᴠᴇᴅ!</b>")
-        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{safe_html_log(e)}</code>")
-        del EDIT_STATES[user_id]
-        raise StopPropagation
+def valid_project(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", name or "")) and name not in (".", "..")
 
-    elif user_id in RENAME_STATES:
-        if message.text.startswith("/"):
-            if message.text.strip().lower() == "/cancel":
-                del RENAME_STATES[user_id]
-                await message.reply_text("🚫 <b>Rᴇɴᴀᴍᴇ Cᴀɴᴄᴇʟᴇᴅ.</b>")
-                raise StopPropagation
-            else:
-                del RENAME_STATES[user_id]
-                await message.reply_text("🚫 <b>Rᴇɴᴀᴍᴇ ᴀʙᴏʀᴛᴇᴅ ᴅᴜᴇ ᴛᴏ ᴄᴏᴍᴍᴀɴᴅ ᴇxᴇᴄᴜᴛɪᴏɴ.</b>")
-                return
-        state = RENAME_STATES.pop(user_id)
-        old_path = state["path"]
-        new_name = message.text.strip()
-        if "/" in new_name or "\\" in new_name or ".." in new_name:
-            await message.reply_text("❌ <b>Iɴᴠᴀʟɪᴅ ғɪʟᴇ ɴᴀᴍᴇ.</b>")
-            raise StopPropagation
-        new_path = os.path.join(os.path.dirname(old_path), new_name)
-        if os.path.exists(new_path):
-            await message.reply_text("❌ <b>Fɪʟᴇ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs!</b>")
-            raise StopPropagation
-        try:
-            os.rename(old_path, new_path)
-            log_collab_event(state["owner_id"], state["proj_name"], user_id, f"Renamed {state['rel_path']} to {new_name}")
-            await message.reply_text(f"✅ <b>Rᴇɴᴀᴍᴇᴅ ᴛᴏ <code>{new_name}</code> sᴜᴄssᴇssғᴜʟʟʏ!</b>")
-        except Exception as e: await message.reply_text(f"❌ <b>Eʀʀᴏʀ:</b>\n<code>{safe_html_log(e)}</code>")
-        raise StopPropagation
 
-@app.on_callback_query(group=-1)
-async def maintenance_check_cb(client: Client, callback: CallbackQuery):
-    global MAINTENANCE_MODE
-    if MAINTENANCE_MODE and callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("⚠️ Maintenance Mode is active.", show_alert=True)
-        raise StopPropagation
+def safe_join(base: str, rel: str) -> str | None:
+    """Join and make sure the result stays inside base (blocks ../ and symlink escapes)."""
+    base_r = os.path.realpath(base)
+    target = os.path.realpath(os.path.join(base_r, rel))
+    return target if target == base_r or target.startswith(base_r + os.sep) else None
 
-# ==========================================
-# 3. HELPER FUNCTIONS & SAFE HTML PARSER
-# ==========================================
-def safe_html_log(text):
-    """ Uses standard html escaping to protect elements from breaking. """
-    if not text: return "(Empty)"
-    return html.escape(str(text))
 
-def get_running_scripts(owner_id):
-    return [RUNNING_SCRIPTS[k] for k, p in ACTIVE_PROCESSES.items() if k.startswith(f"{owner_id}:") and p.returncode is None]
+def visible(name: str) -> bool:
+    if name in HIDDEN:
+        return False
+    return not name.startswith(".") or name.endswith(KEEP_HIDDEN_EXT)
 
-def generate_tree(dir_path, prefix=""):
-    tree_str = ""
-    try: items = os.listdir(dir_path)
-    except PermissionError: return ""
-    items = [i for i in items if i not in ['venv', '__pycache__', '.git'] and not i.startswith('.')]
-    items.sort()
-    for i, item in enumerate(items):
-        path = os.path.join(dir_path, item)
-        is_last = (i == len(items) - 1)
-        connector = "└── " if is_last else "├── "
-        tree_str += f"{prefix}{connector}{item}\n"
-        if os.path.isdir(path): tree_str += generate_tree(path, prefix + ("    " if is_last else "│   "))
-    return tree_str
 
-def get_progress_bar(percentage, length=10):
-    filled = int((percentage / 100) * length)
+def format_size(n: int) -> str:
+    if n < 1024: return f"{n} B"
+    if n < MB: return f"{n / 1024:.1f} KB"
+    if n < 1024 * MB: return f"{n / MB:.1f} MB"
+    return f"{n / (1024 * MB):.2f} GB"
+
+
+def format_uptime(seconds: float) -> str:
+    d, r = divmod(int(seconds), 86400)
+    h, r = divmod(r, 3600)
+    m, s = divmod(r, 60)
+    return f"{d}d {h:02d}:{m:02d}:{s:02d}" if d else f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def bar(pct: float, length: int = 10) -> str:
+    filled = int(max(0, min(100, pct)) / 100 * length)
     return "▰" * filled + "▱" * (length - filled)
 
-def format_uptime(seconds):
-    hours, remainder = divmod(int(seconds), 3600)
-    minutes, secs = divmod(remainder, 60)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
-def get_file_icon(filename):
-    ext = filename.lower().split('.')[-1] if '.' in filename else ""
-    icons = {'py': '🐍', 'txt': '📄', 'log': '📜', 'env': '🔑', 'json': '⚙️', 'yaml': '⚙️', 'yml': '⚙️', 'zip': '🗜️'}
-    return icons.get(ext, '📄')
+def file_icon(name: str) -> str:
+    low = name.lower()
+    ext = low.rsplit(".", 1)[-1] if "." in low else ""
+    if ext == "py": return "🐍"
+    if ext == "log": return "📜"
+    if ext == "env": return "🔑"
+    if low.endswith((".session", ".session-journal")): return "📦"
+    if ext in ("json", "yaml", "yml", "toml"): return "⚙️"
+    if ext in ("zip", "rar", "tar", "gz"): return "🗜️"
+    return "📄"
 
-def get_maintenance_text():
-    status_icon = "Enabled" if MAINTENANCE_MODE else "Disabled"
-    return (f"<u>ι Mᴏɴᴀʀᴄʜ 🪼</u>\n━━━━━━━━━━━━━━━━━━━━\n🔧 <b>Mᴀɪɴᴛᴇɴᴀɴᴄᴇ Sʏsᴛᴇᴍ</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"📡 <b>Sᴛᴀᴛᴜs</b>   • {status_icon}\n🔒 <b>Aᴄᴄᴇss</b>   • Aᴅᴍɪɴ Oɴʟʏ\n⚙️ <b>Sᴄʀɪᴘᴛs</b>   • Rᴜɴɴɪɴɢ\n━━━━━━━━━━━━━━━━━━━━")
 
-def get_maintenance_keyboard():
-    return InlineKeyboardMarkup([
-        [create_btn("Enable", cb="maint_enable"), create_btn("Disable", cb="maint_disable")],
-        [create_btn("Close", cb="maint_close")]
-    ])
+def list_dir(path: str) -> list[tuple[str, bool]]:
+    out = []
+    with contextlib.suppress(OSError):
+        with os.scandir(path) as it:
+            for e in it:
+                if visible(e.name):
+                    out.append((e.name, e.is_dir(follow_symlinks=False)))
+    out.sort(key=lambda t: (not t[1], t[0].lower()))
+    return out
 
-async def generate_dashboard_text(client: Client, view="system"):
-    header = "━━━━━━━━━━━━━━━━━━━━\n🌐 <b>Bʏᴛᴇ Hᴏsᴛ Cʟᴏᴜᴅ OS • v4.0</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    content = ""
-    
-    if view == "files":
-        text = "📂 <b>Nᴇᴛᴡᴏʀᴋ Fɪʟᴇ Aʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ</b>\n━━━━━━━━━━━━━━━━━━\n"
-        users = db.get_all_users()
-        if not users: 
-            content = text + "<i>(No active projects)</i>\n\n"
-        else:
-            for u_id in users:
-                user_dir = get_user_dir(u_id)
-                if not os.path.exists(user_dir): continue
-                projects = [f for f in os.listdir(user_dir) if os.path.isdir(os.path.join(user_dir, f))]
-                if not projects: continue
-                
-                # Try fetching the actual Telegram name of the User
-                try:
-                    u_obj = await client.get_users(int(u_id))
-                    u_name = html.escape(u_obj.first_name or f"User {u_id}")
-                except Exception:
-                    u_name = f"User {u_id}"
-                    
-                text += f"👤 <a href='tg://user?id={u_id}'>{u_name}</a>\n"
-                
-                for proj in projects:
-                    text += f" ├── 📂 {proj}/\n"
-                    proj_path = os.path.join(user_dir, proj)
-                    
-                    all_files = []
-                    # Recursively map all files in the project directory
-                    for root, _, files in os.walk(proj_path):
-                        if 'venv' in root or '__pycache__' in root or '.git' in root: continue
-                        for f in files:
-                            if not f.startswith('.'):
-                                rel_path = os.path.relpath(os.path.join(root, f), proj_path)
-                                all_files.append(rel_path)
-                                
-                    all_files.sort()
-                    for file in all_files:
-                        status = "🟢" if f"{u_id}:{proj}:{file}" in ACTIVE_PROCESSES else get_file_icon(file)
-                        text += f" │   └── {status} {file}\n"
-            content = text + "\n"
 
-    elif view == "system":
-        active_deployments = len([k for k, p in ACTIVE_PROCESSES.items() if p.returncode is None])
-        cpu_percent = psutil.cpu_percent(interval=None) 
-        ram = psutil.virtual_memory()
-        disk = psutil.disk_usage('/')
-        
-        content += (
-            "📊 <b>Sʏsᴛᴇᴍ Vɪᴛᴀʟs</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"⚡ <b>Cᴘᴜ</b>  {get_progress_bar(cpu_percent)} {cpu_percent}%\n"
-            f"📟 <b>Rᴀᴍ</b>  {get_progress_bar(ram.percent)} {ram.percent}%\n"
-            f"💾 <b>Dɪꜱᴋ</b> {get_progress_bar(disk.percent)} {disk.percent}%\n\n"
-            "⚙️ <b>Rᴜɴᴛɪᴍᴇ & Nᴇᴛᴡᴏʀᴋ</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"⏱️ <b>Uᴘᴛɪᴍᴇ</b> → {format_uptime(time.time() - BOT_START_TIME)}\n"
-            f"📦 <b>Aᴄᴛɪᴠᴇ 𝗗𝗲𝗽𝗹𝗼𝘆𝗺𝗲𝗻𝘁𝘀</b> → {active_deployments:02d}\n"
-            f"☁️ <b>Aᴜᴛᴏ-Bᴀᴄᴋᴜᴘ</b> → Eᴠᴇʀʏ {BACKUP_INTERVAL_MINS} Mɪɴs\n"
-        )
-    return header + content
+def project_names(uid) -> list[str]:
+    return sorted(n for n, is_dir in list_dir(user_dir(uid)) if is_dir)
 
-async def render_view_page(msg_or_cb, user_id):
-    state = VIEW_STATES.get(user_id)
-    if not state: 
-        if isinstance(msg_or_cb, CallbackQuery): await msg_or_cb.answer("Session expired.", show_alert=True)
-        return
-        
-    page = state["page"]
-    chunks = state["chunks"]
-    rel_path = state["rel_path"]
-    
-    header_text = f"📖 <b>{rel_path}</b> (Page {page+1}/{len(chunks)})\n"
-    code_text = safe_html_log(chunks[page])
-    final_text = f"{header_text}<pre><code class='language-python'>{code_text}</code></pre>"
-    
-    kb = []
-    nav_row = []
-    if page > 0: nav_row.append(create_btn("⬅️ Prev", cb="view_prev"))
-    if page < len(chunks) - 1: nav_row.append(create_btn("Next ➡️", cb="view_next"))
-    if nav_row: kb.append(nav_row)
-    kb.append([create_btn("❌ Close Viewer", cb="view_close")])
-    
-    if isinstance(msg_or_cb, CallbackQuery):
-        if msg_or_cb.message.text: await msg_or_cb.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
-        else: await msg_or_cb.message.reply_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
+
+def tail_text(path: str, lines: int = 25, max_chars: int = 3500) -> str:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - 64 * 1024))
+        data = f.read().decode("utf-8", "replace")
+    text = "\n".join(data.splitlines()[-lines:])
+    return text[-max_chars:] if text.strip() else ""
+
+
+def is_running(key: str) -> bool:
+    p = ACTIVE_PROCESSES.get(key)
+    return p is not None and p.returncode is None
+
+
+def running_keys(uid) -> list[str]:
+    return [k for k in list(ACTIVE_PROCESSES) if k.startswith(f"{uid}:") and is_running(k)]
+
+
+def get_running_scripts(uid) -> list[str]:
+    return [RUNNING_SCRIPTS[k] for k in running_keys(uid) if k in RUNNING_SCRIPTS]
+
+
+def paginate(items: list, pg: int, size: int = PAGE):
+    pages = max(1, -(-len(items) // size))
+    pg = max(0, min(pg, pages - 1))
+    return items[pg * size:(pg + 1) * size], pg, pages
+
+
+# ---- callback_data: 64-byte limit workaround (long values become short tokens) ----
+_REFS: OrderedDict[str, str] = OrderedDict()
+
+
+_PENDING: dict[str, str] = {}
+_flusher: asyncio.Task | None = None
+
+
+async def _flush_pending() -> None:
+    await asyncio.sleep(0.3)                       # let a whole keyboard render, then write once, sequentially
+    while _PENDING:
+        token, value = _PENDING.popitem()
+        with contextlib.suppress(Exception):
+            await acache_set("cb:" + token, value, 7 * 86400)
+
+
+def _persist(token: str, value: str) -> None:
+    global _flusher
+    _PENDING[token] = value
+    if _flusher is None or _flusher.done():
+        with contextlib.suppress(RuntimeError):
+            _flusher = spawn(_flush_pending())
+
+
+def R(value: str) -> str:
+    if len(value.encode()) <= 24 and "|" not in value and not value.startswith("~"):
+        return value
+    token = "~" + hashlib.blake2s(value.encode(), digest_size=6).hexdigest()
+    if token not in _REFS:
+        _REFS[token] = value
+        if len(_REFS) > 5000:
+            _REFS.popitem(last=False)
+        _persist(token, value)
+    return token
+
+
+async def D(token: str) -> str | None:
+    if not token.startswith("~"):
+        return token
+    return _REFS.get(token) or await acache_get("cb:" + token)
+
+
+# ---- callback data classes (separator "|" so ":" in names is safe) ----
+class Menu(CallbackData, prefix="m", sep="|"):
+    a: str
+    pg: int = 0
+
+
+class Proj(CallbackData, prefix="p", sep="|"):
+    n: str
+
+
+class Fx(CallbackData, prefix="x", sep="|"):      # explorer inside the active project
+    a: str
+    r: str = "."
+    pg: int = 0
+
+
+class Mf(CallbackData, prefix="f", sep="|"):      # /myfiles manager
+    a: str
+    p: str = ""
+    f: str = ""
+    pg: int = 0
+
+
+class Kill(CallbackData, prefix="k", sep="|"):
+    p: str
+    r: str
+
+
+class Log(CallbackData, prefix="l", sep="|"):
+    a: str
+    f: str = "run.log"
+
+
+class Fa(CallbackData, prefix="a", sep="|"):      # file actions (works for explorer + /myfiles)
+    a: str
+    p: str
+    r: str
+    m: str = "x"          # x = explorer, m = /myfiles
+    pg: int = 0
+
+
+class Own(CallbackData, prefix="o", sep="|"):
+    a: str
+    k: str = ""
+    pg: int = 0
+
+
+class Dash(CallbackData, prefix="d", sep="|"):
+    v: str
+    ref: bool = False
+
+
+# ---- coloured buttons ("smart" palette) ----
+PRIMARY, SUCCESS, DANGER = "primary", "success", "danger"
+
+
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u25A0-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
+
+
+def btn(text: str, data: str, style: str | None = None, raw: bool = False) -> InlineKeyboardButton:
+    """Buttons carry no emojis: labels are stripped (raw=True keeps real file/project names untouched)."""
+    if not raw:
+        text = _EMOJI.sub("", text).strip()
+    kw = {"style": style} if style else {}
+    return InlineKeyboardButton(text=text, callback_data=data, **kw)
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows if r])
+
+
+def nav_row(pg: int, pages: int, make) -> list:
+    if pages <= 1:
+        return []
+    row = []
+    if pg > 0:
+        row.append(btn("⬅️ Prev", make(pg - 1)))
+    row.append(btn(f"{pg + 1}/{pages}", make(pg)))
+    if pg < pages - 1:
+        row.append(btn("Next ➡️", make(pg + 1)))
+    return row
+
+
+async def answer(cb: CallbackQuery, text: str | None = None, alert: bool = False) -> None:
+    with contextlib.suppress(TelegramAPIError):
+        await cb.answer(text, show_alert=alert)
+
+
+async def present(event, view, embed: bool = False) -> None:
+    """embed=True renders the buttons inside the rich message (Bot API 10.3) instead of under it."""
+    rich, markup = view
+    if isinstance(event, CallbackQuery):
+        if isinstance(event.message, Message):
+            await ui.edit(bot, event.message, rich, markup, embed)
     else:
-        await msg_or_cb.reply_text(final_text, reply_markup=InlineKeyboardMarkup(kb))
+        await ui.send(bot, event.chat.id, rich, markup, embed)
 
-# ==========================================
-# 4. ☁️ TELEGRAM CLOUD RESTORE & BACKUP
-# ==========================================
-async def restore_system(client):
-    try: msg = await client.send_message(ADMIN_IDS[0], "☁️ <b>Cʜᴇᴄᴋɪɴɢ ʙᴀᴄᴋᴜᴘs...</b>")
-    except: msg = None
 
+# ---- rich wrappers: every bot message goes through richui (native rich message, HTML fallback) ----
+_PRE = re.compile(r"(<pre>.*?</pre>)", re.S)
+
+
+def rich_text(text: str) -> str:
+    """Turn a classic-HTML notice (inline tags + newlines) into rich-message blocks."""
+    out: list[str] = []
+    for part in _PRE.split(text):
+        if part.startswith("<pre>"):
+            out.append(part)
+        else:
+            out.extend(f"<p>{ln}</p>" for ln in part.split("\n") if ln.strip())
+    return "".join(out)
+
+
+async def say(chat_id, text: str, markup=None) -> Message | None:
     try:
-        chat = await client.get_chat(BACKUP_CHANNEL_ID)
-        if chat.pinned_message:
-            full_msg = await client.get_messages(BACKUP_CHANNEL_ID, chat.pinned_message.id)
-            if full_msg.document and full_msg.document.file_name == "system_backup.zip":
-                if msg: await msg.edit_text("📥 <b>Rᴇsᴛᴏʀɪɴɢ Bʏᴛᴇ Hᴏsᴛ Sʏsᴛᴇᴍ...</b>")
-                file_path = await client.download_media(full_msg.document)
-                
-                def _extract():
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref: zip_ref.extractall(".")
-                    os.remove(file_path)
-                await asyncio.to_thread(_extract)
-                
-                if msg: await msg.edit_text("✅ <b>Rᴇsᴛᴏʀᴇ CᴏᴍPLᴇᴛᴇ!</b>")
-                return
-        if msg: await msg.edit_text("ℹ️ <i>No backup found. Starting fresh.</i>")
-    except Exception as e:
-        if msg: await msg.edit_text(f"⚠️ <b>Rᴇsᴛᴏʀᴇ Fᴀɪʟᴇᴅ:</b>\n<code>{safe_html_log(e)}</code>")
+        return await ui.send(bot, chat_id, rich_text(text), markup)
+    except TelegramAPIError as exc:
+        log.warning("say() failed: %s", exc)
+        return None
 
-async def perform_backup(client, status_msg=None):
-    global LAST_BACKUP_TIME
-    LAST_BACKUP_TIME = time.time()
-    zip_path = "system_backup.zip"
+
+async def reply(event: Message, text: str, markup=None) -> Message:
+    return await ui.send(bot, event.chat.id, rich_text(text), markup)
+
+
+async def edit_msg(msg: Message, text: str, markup=None) -> bool:
+    return await ui.edit(bot, msg, rich_text(text), markup)
+
+
+def user_message(event) -> Message | None:
+    return event.message if isinstance(event, CallbackQuery) and isinstance(event.message, Message) else None
+
+
+async def send_file(cb: CallbackQuery, path: str, chat_id) -> None:
+    """Send a file as a document and always tell the user what happened (no silent failures)."""
     try:
-        def _zip_files():
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                for db_file in ["runner_panel.db", "active_runs.json", "collabs.json", "backup_config.json"]:
-                    if os.path.exists(db_file): zipf.write(db_file)
-                for file in os.listdir("."):
-                    if file.endswith((".session", ".session-journal")): zipf.write(file)
-                if os.path.exists("projects"):
-                    for root, _, files in os.walk("projects"):
-                        if 'venv' in root or '__pycache__' in root or '.git' in root: continue
-                        for file in files: zipf.write(os.path.join(root, file))
-        await asyncio.to_thread(_zip_files)
-        
-        chat = await client.get_chat(BACKUP_CHANNEL_ID)
-        if chat.pinned_message: await client.delete_messages(BACKUP_CHANNEL_ID, chat.pinned_message.id)
-        
-        sent_msg = await client.send_document(BACKUP_CHANNEL_ID, document=zip_path, caption=f"☁️ <b>Bʏᴛᴇ Hᴏsᴛ Bᴀᴄᴋᴜᴘ</b>\n📅 {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        os.remove(zip_path)
-        await sent_msg.pin(disable_notification=True)
-        if status_msg: await status_msg.edit_text("✅ <b>Bᴀᴄᴋᴜᴘ sᴀᴠᴇᴅ ᴛᴏ Cʟᴏᴜᴅ!</b>")
-    except Exception as e:
-        if status_msg: await status_msg.edit_text(f"❌ <b>Bᴀᴄᴋᴜᴘ Fᴀɪʟᴇᴅ:</b>\n<code>{safe_html_log(e)}</code>")
+        size = os.path.getsize(path)
+    except OSError:
+        return await answer(cb, "❌ File not found.", True)
+    if size == 0:
+        return await answer(cb, "⚠️ File is empty — Telegram can't send empty files.", True)
+    if size > MAX_UPLOAD:
+        return await answer(cb, f"⚠️ {format_size(size)} is over the {format_size(MAX_UPLOAD)} Bot API limit.", True)
+    await answer(cb, "📥 Sending…")
+    try:
+        await bot.send_document(chat_id, FSInputFile(path), request_timeout=600)
+    except TelegramRetryAfter as exc:
+        await asyncio.sleep(exc.retry_after + 1)
+        with contextlib.suppress(TelegramAPIError):
+            await bot.send_document(chat_id, FSInputFile(path), request_timeout=600)
+    except Exception as exc:                                  # noqa: BLE001 - report every failure to the user
+        log.warning("download failed for %s: %s", path, exc)
+        await say(chat_id, f"❌ <b>Download failed:</b> <code>{esc(str(exc)[:300])}</code>")
 
-async def auto_backup_loop(client):
-    global LAST_BACKUP_TIME
-    while True:
-        await asyncio.sleep(60) 
-        if time.time() - LAST_BACKUP_TIME >= BACKUP_INTERVAL_MINS * 60:
-            await perform_backup(client)
 
-# ==========================================
-# 5. 🚨 HTML ANIMATED DEPLOYMENT & AUTO-HEAL
-# ==========================================
-def get_recent_logs(project_dir):
-    log_file_path = os.path.join(project_dir, "run.log")
-    if os.path.exists(log_file_path):
-        with open(log_file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-            return "".join(lines[-15:])
-    return "Container output initializing..."
+# ---- zip helpers ----
+def safe_extract(zip_path: str, dest: str) -> None:
+    dest_r = os.path.realpath(dest)
+    with zipfile.ZipFile(zip_path) as z:
+        infos = z.infolist()
+        if sum(x.file_size for x in infos) > 2048 * MB:
+            raise ValueError("archive too large when extracted (>2 GB)")
+        for x in infos:
+            t = os.path.realpath(os.path.join(dest_r, x.filename))
+            if not (t == dest_r or t.startswith(dest_r + os.sep)):
+                raise ValueError(f"unsafe path in archive: {x.filename}")
+        z.extractall(dest_r)
 
-async def read_stdout(process, client, chat_id, project_dir, owner_id, rel_path, attempted_modules):
-    process_key = f"{owner_id}:{os.path.basename(project_dir)}:{rel_path}"
-    log_file_path = os.path.join(project_dir, "run.log")
-    pip_bin = os.path.join(os.path.abspath(project_dir), "venv", "bin", "pip")
 
-    while True:
+def zip_dir(src: str, zip_path: str, extra_files: list[tuple[str, str]] | None = None, prefix_root: bool = False,
+            lean: bool = False) -> None:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=3 if lean else 6) as z:
+        for path, arc in extra_files or []:
+            if os.path.exists(path):
+                z.write(path, arc)
+        if os.path.isdir(src):
+            for root, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d not in HIDDEN]
+                for fn in files:
+                    if lean and (fn == "run.log" or fn.endswith(".pyc")):
+                        continue                  # logs and bytecode are never worth backing up
+                    full = os.path.join(root, fn)
+                    arc = os.path.relpath(full, "." if prefix_root else src)
+                    with contextlib.suppress(OSError):
+                        z.write(full, arc)
+
+
+# ============================================================================ #
+# SUBPROCESS ENGINE
+# ============================================================================ #
+def _signal_group(proc, sig) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)           # processes start in their own session/group
+
+
+async def run_cmd(*args, cwd=None, timeout=900, env=None) -> tuple[int, str]:
+    """Run a helper command with a hard timeout so nothing can hang the panel."""
+    env = {**{k: v for k, v in os.environ.items() if k != "BOT_TOKEN"}, **PIP_ENV, **(env or {})}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, cwd=cwd, env=env, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+        )
+    except (FileNotFoundError, PermissionError) as exc:       # e.g. git not installed on this host
+        return 127, f"cannot run '{args[0]}': {exc}"
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        _signal_group(proc, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return -1, "timed out"
+    return proc.returncode or 0, out.decode("utf-8", "replace")[-1500:]
+
+
+async def stop_process(key: str) -> str:
+    proc = ACTIVE_PROCESSES.pop(key, None)
+    name = RUNNING_SCRIPTS.pop(key, key)
+    START_TIMES.pop(key, None)
+    PENDING_RESUME.pop(key, None)
+    save_running_state()
+    if proc and proc.returncode is None:
+        _signal_group(proc, signal.SIGTERM)
         try:
-            line = await asyncio.wait_for(process.stdout.readline(), timeout=1.5)
-            if not line: break 
-            decoded = line.decode('utf-8', errors='ignore').strip()
-            if decoded:
-                with open(log_file_path, "a", encoding="utf-8") as f: f.write(decoded + "\n")
-                
-                match = re.search(r"No module named '([^']+)'", decoded)
-                if match:
-                    module = match.group(1)
-                    if module in attempted_modules: continue
-                    attempted_modules.add(module)
-                    
-                    pkg_map = {"dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml", "PIL": "Pillow", "telebot": "pyTelegramBotAPI"}
-                    pkg = pkg_map.get(module, module)
-                    
-                    anim = f"⚙️ <u><b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b></u>\n└─ missing module detected: <code>{pkg}</code>\n└─ installing dependencies..."
-                    msg = await client.send_message(chat_id, anim)
-                    
-                    proc = await asyncio.create_subprocess_shell(f"{pip_bin} install {pkg}")
-                    await proc.wait()
-                    
-                    # Persist automatically installed module into requirements.txt
-                    try:
-                        req_p = os.path.join(project_dir, "requirements.txt")
-                        mode = "a" if os.path.exists(req_p) else "w"
-                        with open(req_p, mode) as f: f.write(f"\n{pkg}")
-                    except Exception: pass
-                    
-                    anim = f"⚙️ <u><b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗜𝗡𝗜𝗧𝗜𝗔𝗧𝗘𝗗...</b></u>\n└─ missing module detected: <code>{pkg}</code>\n└─ resolving packages ✓\n\n🔁 <b>Restarting script...</b>"
-                    await msg.edit_text(anim)
-                    
-                    if process.returncode is None:
-                        process.terminate()
-                        await process.wait() 
-                    
-                    await asyncio.sleep(0.5)
-                    await msg.delete()
-                    asyncio.create_task(start_process(client, chat_id, chat_id, rel_path, attempted_modules, action="autoheal"))
-                    return 
+            await asyncio.wait_for(proc.wait(), 5)
         except asyncio.TimeoutError:
-            if process.returncode is not None: break 
-                
-    await process.wait()
-    if ACTIVE_PROCESSES.get(process_key) == process:
-        RUNNING_SCRIPTS.pop(process_key, None)
-        ACTIVE_PROCESSES.pop(process_key, None)
-        save_running_state() 
+            _signal_group(proc, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 3)
+    return name
 
-async def start_process(client, chat_id, initiator_id, rel_path, attempted_modules=None, action="deploy"):
-    if attempted_modules is None: attempted_modules = set()
-    
-    active_proj_str = db.get_active_project(initiator_id)
-    if not active_proj_str: return await client.send_message(chat_id, "❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    
-    owner_id, proj_name = resolve_project_owner(initiator_id, active_proj_str)
-    process_key = f"{owner_id}:{proj_name}:{rel_path}"
-    abs_project_dir = os.path.abspath(get_project_dir(owner_id, proj_name))
-    
-    if not os.path.exists(os.path.join(abs_project_dir, rel_path)): 
-        return await client.send_message(chat_id, f"❌ <code>{rel_path}</code> <b>ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-    
-    if process_key in ACTIVE_PROCESSES and ACTIVE_PROCESSES[process_key].returncode is None:
-        return await client.send_message(chat_id, f"⚠️ <code>{rel_path}</code> <b>ɪs ᴀʟʀᴇᴀᴅʏ ʀᴜɴɴɪɴɢ!</b>")
 
-    log_collab_event(owner_id, proj_name, initiator_id, f"Started code execution: {rel_path}")
+def _deprioritize(pid: int) -> None:
+    """Scripts must never starve the panel: lower CPU priority + first pick for the OOM killer."""
+    with contextlib.suppress(Exception):
+        psutil.Process(pid).nice(10)
+    with contextlib.suppress(OSError):
+        with open(f"/proc/{pid}/oom_score_adj", "w") as f:
+            f.write("500")
 
-    if action == "deploy": header = "⚙️ <b>𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧...</b>"
-    elif action == "restart": header = "🔁 <b>𝗥𝗘𝗦𝗧𝗔𝗥𝗧𝗜𝗡𝗚 𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧...</b>"
-    else: header = "🔧 <b>𝗔𝗨𝗧𝗢-𝗛𝗘𝗔𝗟 𝗥𝗘𝗦𝗧𝗔𝗥𝗧...</b>"
-        
-    anim = f"{header}\n\n📦 <b>𝗖𝗥𝗘𝗔𝗧𝗜𝗡𝗚 𝗩𝗜𝗥𝗧𝗨𝗔𝗟 𝗘𝗡𝗩𝗜𝗥𝗢𝗡𝗠𝗘𝗡𝗧...</b>\n"
-    msg = await client.send_message(chat_id, anim)
-    
-    venv_dir = os.path.join(abs_project_dir, "venv")
-    pip_bin = os.path.join(venv_dir, "bin", "pip")
-    
+
+_ENV_SEM: asyncio.Semaphore | None = None
+
+
+def env_lock() -> asyncio.Semaphore:
+    """At most 2 venv/pip jobs at a time (created lazily so it binds to the running loop)."""
+    global _ENV_SEM
+    if _ENV_SEM is None:
+        _ENV_SEM = asyncio.Semaphore(2)
+    return _ENV_SEM
+
+
+MODULE_TO_PIP = {
+    "dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml",
+    "PIL": "Pillow", "telebot": "pyTelegramBotAPI", "sklearn": "scikit-learn", "Crypto": "pycryptodome",
+    "dateutil": "python-dateutil", "telethon": "telethon", "pyrogram": "pyrofork", "git": "GitPython",
+}
+
+
+def _file_digest(path: str) -> str | None:
     try:
-        if not os.path.exists(venv_dir):
-            await (await asyncio.create_subprocess_shell(f"python3 -m venv {venv_dir}")).wait()
-            
-        anim += "└─ venv initialized ✓\n\n"
-        await msg.edit_text(anim)
-        await asyncio.sleep(0.3)
-        
-        req_path = os.path.join(abs_project_dir, "requirements.txt")
-        
-        # --- AUTO-GENERATE requirements.txt if missing ---
-        if not os.path.exists(req_path) and action != "autoheal":
-            anim += "📄 <b>𝗔𝗨𝗧𝗢-𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗜𝗡𝗚 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧𝗦...</b>\n"
-            await msg.edit_text(anim)
-            try:
-                try: stdlib = set(sys.stdlib_module_names)
-                except AttributeError: stdlib = {'os', 'sys', 'time', 'datetime', 'json', 're', 'math', 'random', 'asyncio', 'logging', 'sqlite3', 'threading', 'socket', 'urllib', 'hashlib', 'pathlib', 'collections', 'itertools', 'typing', 'subprocess', 'shutil', 'base64'}
-                
-                imports = set()
-                for root, _, files in os.walk(abs_project_dir):
-                    if 'venv' in root or '__pycache__' in root or '.git' in root: continue
-                    for file in files:
-                        if file.endswith('.py'):
-                            try:
-                                with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                                    tree = ast.parse(f.read())
-                                    for node in ast.walk(tree):
-                                        if isinstance(node, ast.Import):
-                                            for n in node.names: imports.add(n.name.split('.')[0])
-                                        elif isinstance(node, ast.ImportFrom):
-                                            if node.module: imports.add(node.module.split('.')[0])
-                            except Exception: pass
-                
-                pkg_map = {"dotenv": "python-dotenv", "bs4": "beautifulsoup4", "cv2": "opencv-python", "yaml": "pyyaml", "PIL": "Pillow", "telebot": "pyTelegramBotAPI"}
-                final_reqs = [pkg_map.get(imp, imp) for imp in imports if imp not in stdlib and not imp.startswith('_')]
-                
-                if final_reqs:
-                    with open(req_path, "w") as f: f.write("\n".join(final_reqs))
-                    anim += "└─ generated successfully ✓\n\n"
-                else:
-                    anim += "└─ no external dependencies detected ✓\n\n"
-                await msg.edit_text(anim)
-                await asyncio.sleep(0.3)
-            except Exception as e:
-                anim += f"└─ ⚠️ Auto-generation failed.\n└─ 💡 <b>Suggest:</b> Please create requirements.txt manually and upload.\n\n"
-                await msg.edit_text(anim)
-                await asyncio.sleep(0.5)
+        with open(path, "rb") as f:
+            return hashlib.blake2s(f.read()).hexdigest()
+    except OSError:
+        return None
 
-        # Proceed to install requirements.txt if present
-        if os.path.exists(req_path) and action != "autoheal":
-            anim += "📡 <b>𝗙𝗘𝗧𝗖𝗛𝗜𝗡𝗚 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧𝗦...</b>\n└─ installing dependencies...\n"
-            await msg.edit_text(anim)
-            
-            req_proc = await asyncio.create_subprocess_shell(f"{pip_bin} install -r {req_path}")
-            await req_proc.wait()
-            
-            anim += "└─ resolving packages ✓\n\n"
-            await msg.edit_text(anim)
-            await asyncio.sleep(0.3)
 
-        anim += "🛠️ <b>𝗖𝗥𝗘𝗔𝗧𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...</b>\n"
-        await msg.edit_text(anim)
-        await asyncio.sleep(0.3)
-
-        def enforce_ram_limit():
-            if HAS_RESOURCE:
-                try:
-                    max_bytes = int(1.2 * 1024 * 1024 * 1024)
-                    resource.setrlimit(resource.RLIMIT_AS, (max_bytes, max_bytes))
-                except Exception: pass
-
-        process = await asyncio.create_subprocess_exec(
-            os.path.join(venv_dir, "bin", "python"), "-u", rel_path,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            cwd=abs_project_dir,
-            preexec_fn=enforce_ram_limit if HAS_RESOURCE else None 
-        )
-        
-        anim += "└─ container boot sequence started ✓\n\n"
-        await msg.edit_text(anim)
-        
-        await asyncio.sleep(1.0) 
-        if process.returncode is not None:
-            anim += f"❌ <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b></u>\n└─ Process crashed instantly (Code: {process.returncode}). View logs to debug."
-            return await msg.edit_text(anim)
-
-        ACTIVE_PROCESSES[process_key] = process
-        RUNNING_SCRIPTS[process_key] = f"{proj_name}/{rel_path}"
-        save_running_state() 
-        asyncio.create_task(read_stdout(process, client, chat_id, abs_project_dir, owner_id, rel_path, attempted_modules))
-
-        keyboard = InlineKeyboardMarkup([
-            [create_btn("🔄 Refresh Logs", cb="refresh_log_run.log"), create_btn("🔁 Restart", cb=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])],
-            [create_btn("🛑 Stop Process", cb=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64])]
-        ])
-        
-        recent_log = get_recent_logs(abs_project_dir)
-        anim += f"🚀 <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟 ✓</b></u>\n\n<pre><code class='language-bash'>{safe_html_log(recent_log)}</code></pre>"
-        await msg.edit_text(anim, reply_markup=keyboard)
-
-    except Exception as e:
-        anim += f"\n❌ <u><b>𝗗𝗘𝗣𝗟𝗢𝗬𝗠𝗘𝗡𝗧 𝗨𝗡𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟</b></u>\n└─ Error: <code>{safe_html_log(e)}</code>"
-        await msg.edit_text(anim)
-
-async def restart_process(client, chat_id, initiator_id, active_proj_str, rel_path):
-    owner_id, proj_name = resolve_project_owner(initiator_id, active_proj_str)
-    process_key = f"{owner_id}:{proj_name}:{rel_path}"
-    
-    if process_key in ACTIVE_PROCESSES and ACTIVE_PROCESSES[process_key].returncode is None:
-        ACTIVE_PROCESSES[process_key].terminate()
-        ACTIVE_PROCESSES.pop(process_key, None)
-        RUNNING_SCRIPTS.pop(process_key, None)
-    
-    log_collab_event(owner_id, proj_name, initiator_id, f"Restarted code execution: {rel_path}")
-    
-    prev_active = db.get_active_project(initiator_id)
-    db.set_active_project(initiator_id, active_proj_str)
-    await start_process(client, chat_id, initiator_id, rel_path, action="restart")
-    db.set_active_project(initiator_id, prev_active)
-
-# ==========================================
-# 6. AUTO START PROCESSES ON BOOT
-# ==========================================
-async def resume_active_processes(client):
-    saved_states = load_running_state()
-    if not saved_states: return
-    print(f"🔄 Found {len(saved_states)} previously active scripts. Resuming...")
-    for process_key, script_path in list(saved_states.items()):
-        try:
-            owner_id_str, proj_name, rel_path = process_key.split(":", 2)
-            owner_id = int(owner_id_str)
-            prev_active = db.get_active_project(owner_id)
-            db.set_active_project(owner_id, proj_name) 
-            
-            try: await client.send_message(owner_id, f"🔄 <b>Sʏsᴛᴇᴍ Rᴇʙᴏᴏᴛᴇᴅ:</b> Aᴜᴛᴏ-ʀᴇsᴜᴍɪɴɢ <code>{proj_name}/{rel_path}</code>...")
-            except Exception: pass
-            
-            await start_process(client, owner_id, owner_id, rel_path)
-            db.set_active_project(owner_id, prev_active)
-            await asyncio.sleep(0.5) 
-        except Exception as e:
-            print(f"⚠️ Failed to resume {script_path}: {e}")
-
-# ==========================================
-# 7. UI MENUS / CALLBACK HANDLERS
-# ==========================================
-async def send_main_menu(msg_or_cb):
-    user_id = msg_or_cb.from_user.id
-    keyboard = InlineKeyboardMarkup([
-        [create_btn("📁 Mʏ Pʀᴏᴊᴇᴄᴛs", cb="menu_projects"), create_btn("➕ Nᴇᴡ Pʀᴏᴊᴇᴄᴛ", cb="menu_new")],
-        [create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="fm_.")],
-        [create_btn("🛑 Sᴛᴏᴘ Pʀᴏᴄᴇss", cb="menu_stop"), create_btn("📜 Vɪᴇᴡ Lᴏɢs", cb="menu_logs")],
-        [create_btn("📊 Sʏsᴛᴇᴍ Vɪᴛᴀʟs", cb="dash_sys"), create_btn("🆘 Hᴇʟᴘ", cb="menu_help")]
-    ])
-    
-    active = db.get_active_project(user_id)
-    if active and "@" in active: active_display = f"🤝 {active.split('@')[1]} (Collab)"
-    else: active_display = active if active else "None"
-        
-    running = get_running_scripts(user_id)
-    status = f"📊 Aᴄᴛɪᴠᴇ: <code>{active_display}</code>"
-    if running: status += "\n\n🟢 <b>Rᴜɴɴɪɴɢ Lᴏᴄᴀʟʟʏ:</b>\n" + "".join([f"   ├─ 🟢 <code>{s}</code>\n" for s in running])
-                
-    text = f"🪼 <b>Bʏᴛᴇ Hᴏsᴛ Cʟᴏᴜᴅ OS</b>\n\n{status}\n\n<i>Sᴇʟᴇᴄᴛ ᴀɴ ᴏᴘᴛɪᴏɴ ʙᴇʟᴏᴡ:</i>"
-    if isinstance(msg_or_cb, Message): await msg_or_cb.reply_text(text, reply_markup=keyboard)
-    else: await msg_or_cb.message.edit_text(text, reply_markup=keyboard)
-
-async def render_projects(client, message, user_id, is_cb=True):
-    user_dir = get_user_dir(user_id)
-    projects = [f for f in os.listdir(user_dir) if os.path.isdir(os.path.join(user_dir, f))] if os.path.exists(user_dir) else []
-    
-    collabs = get_collabs()
-    shared_with_me = []
-    for key, users in collabs.items():
-        if user_id in users: shared_with_me.append(key)
-            
-    if not projects and not shared_with_me:
-        return await (message.edit_text if is_cb else message.reply_text)("❌ <b>Nᴏ ᴘʀᴏᴊᴇᴄᴛs ᴏʀ ᴄᴏʟʟᴀʙs ғᴏᴜɴᴅ.</b>")
-
-    keyboard, row = [], []
-    running = get_running_scripts(user_id)
-    
-    for proj in projects:
-        icon = "🟢" if any(rs.startswith(f"{proj}/") for rs in running) else "📁"
-        row.append(create_btn(f"{icon} {proj}", cb=f"set_proj_{proj}"[:64]))
-        if len(row) == 2: keyboard.append(row); row = []
-    if row: keyboard.append(row); row = []
-    
-    for shared in shared_with_me:
-        owner_str, proj = shared.split(":")
-        row.append(create_btn(f"🤝 {proj}", cb=f"set_proj_{owner_str}@{proj}"[:64]))
-        if len(row) == 2: keyboard.append(row); row = []
-    if row: keyboard.append(row)
-        
-    keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", cb="menu_main")])
-    active = db.get_active_project(user_id)
-    text = f"🗂 <b>Wᴏʀᴋsᴘᴀᴄᴇ Sᴇʟᴇᴄᴛɪᴏɴ</b>\n🌟 Aᴄᴛɪᴠᴇ: <code>{active}</code>"
-    await (message.edit_text if is_cb else message.reply_text)(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
-@app.on_callback_query()
-async def handle_callbacks(client: Client, callback: CallbackQuery):
-    user_id, data = callback.from_user.id, callback.data
-
-    if data == "maint_enable" and user_id in ADMIN_IDS:
-        global MAINTENANCE_MODE; MAINTENANCE_MODE = True
-        await callback.answer("Maintenance Enabled!")
-        await callback.message.edit_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
-    elif data == "maint_disable" and user_id in ADMIN_IDS:
-        MAINTENANCE_MODE = False
-        await callback.answer("Maintenance Disabled!")
-        await callback.message.edit_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
-    elif data == "maint_close" and user_id in ADMIN_IDS:
-        await callback.answer("Closed!")
-        await callback.message.delete()
-
-    elif data.startswith("collab_acc_") or data.startswith("collab_rej_"):
-        invite_id = data.split("_")[2]
-        if invite_id not in PENDING_INVITES: return await callback.answer("❌ Invite expired or invalid.", show_alert=True)
-            
-        invite = PENDING_INVITES[invite_id]
-        if invite["collab_id"] != user_id: return await callback.answer("❌ This invite is not for you.", show_alert=True)
-            
-        owner_id, proj_name = invite["owner_id"], invite["proj_name"]
-        
-        if data.startswith("collab_acc_"):
-            collabs = get_collabs()
-            key = f"{owner_id}:{proj_name}"
-            if key not in collabs: collabs[key] = []
-            if user_id not in collabs[key]: collabs[key].append(user_id)
-            save_collabs(collabs)
-            await callback.answer("✅ Invite Accepted!")
-            await callback.message.edit_text(f"✅ <b>You accepted the invite! You are now a collaborator on <code>{proj_name}</code>.</b>")
-            try: await client.send_message(owner_id, f"✅ User <code>{user_id}</code> accepted your invite to <code>{proj_name}</code>.")
-            except: pass
-        else:
-            await callback.answer("❌ Invite Rejected!")
-            await callback.message.edit_text(f"❌ <b>You rejected the invite for <code>{proj_name}</code>.</b>")
-            try: await client.send_message(owner_id, f"❌ User <code>{user_id}</code> rejected your invite to <code>{proj_name}</code>.")
-            except: pass
-        del PENDING_INVITES[invite_id]
-
-    elif data == "collab_info":
-        active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.", show_alert=True)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        collabs = get_collabs()
-        collab_users = collabs.get(f"{owner_id}:{proj_name}", [])
-        
-        text = f"👥 <b>Cᴏʟʟᴀʙ Iɴғᴏ:</b> <code>{proj_name}</code>\n👑 <b>Oᴡɴᴇʀ:</b> <code>{owner_id}</code>\n\n<b>Cᴏʟʟᴀʙᴏʀᴀᴛᴏʀs:</b>\n"
-        if collab_users:
-            for cu in collab_users: text += f" ├─ <code>{cu}</code>\n"
-        else: text += "<i>(None)</i>"
-        
-        await callback.answer("Viewing Collab Info")
-        await callback.message.reply_text(text)
-
-    elif data == "menu_main": 
-        await callback.answer("Opening Main Menu...")
-        await send_main_menu(callback)
-        
-    elif data == "menu_projects": 
-        await callback.answer("Loading Projects...")
-        await render_projects(client, callback.message, user_id, True)
-        
-    elif data == "menu_new": 
-        await callback.answer("Creating New Project...")
-        await callback.message.edit_text("➕ Sᴇɴᴅ <code>/newproject [name]</code> ᴏʀ <code>/clone [URL]</code>")
-
-    # FILE EXPLORER
-    elif data.startswith("fm_") and "mkdir" not in data:
-        rel_path = data[3:]
-        active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
-        
-        USER_CWD[user_id] = rel_path 
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        target_dir = os.path.join(get_project_dir(owner_id, proj_name), rel_path) if rel_path != "." else get_project_dir(owner_id, proj_name)
-        if not os.path.exists(target_dir): return await callback.answer("❌ Iɴᴠᴀʟɪᴅ ᴘᴀᴛʜ.", show_alert=True)
-
-        items = sorted(os.listdir(target_dir))
-        keyboard = []
-        for item in items:
-            if item in ['venv', '__pycache__', '.git'] or (item.startswith('.') and not item.endswith('.session')): continue
-            
-            if item == "collab_audit.log":
-                collabs = get_collabs()
-                if owner_id == user_id and not collabs.get(f"{owner_id}:{proj_name}"): continue
-            
-            item_rel = os.path.join(rel_path, item).replace("\\", "/") if rel_path != "." else item
-            is_dir = os.path.isdir(os.path.join(target_dir, item))
-            
-            icon = "📁" if is_dir else get_file_icon(item)
-            if not is_dir and f"{owner_id}:{proj_name}:{item_rel}" in ACTIVE_PROCESSES: 
-                icon = "🟢"
-                
-            keyboard.append([create_btn(f"{icon} {item}", cb=f"{'fm' if is_dir else 'fl'}_{item_rel}"[:64])])
-                
-        if rel_path == ".": 
-            keyboard.append([create_btn("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", cb="fm_mkdir_."), create_btn("👥 Cᴏʟʟᴀʙ Iɴғᴏ", cb="collab_info")])
-            keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Pʀᴏᴊᴇᴄᴛs", cb="menu_projects")]) 
-        else: 
-            keyboard.append([create_btn("➕ Nᴇᴡ Fᴏʟᴅᴇʀ", cb=f"fm_mkdir_{rel_path}"[:64])])
-            parent = os.path.dirname(rel_path) or "."
-            keyboard.append([create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{parent}"[:64]), create_btn("🗑 Dᴇʟᴇᴛᴇ Fᴏʟᴅᴇʀ", cb=f"deldir_{rel_path}"[:64])])
-            
-        keyboard.append([create_btn("🏠 Mᴀɪɴ Mᴇɴᴜ", cb="menu_main")])
-        
-        collab_tag = "🤝 Collab" if owner_id != user_id else "Personal"
-        await callback.answer("Folder loaded!")
-        await callback.message.edit_text(f"📂 <b>Bʏᴛᴇ Hᴏsᴛ Exᴘʟᴏʀᴇʀ:</b> <code>{proj_name}/{rel_path}</code> ({collab_tag})", reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("fm_mkdir_"):
-        rel_path = data.split("fm_mkdir_")[1]
-        await callback.answer("Awaiting folder name...")
-        await callback.message.edit_text(f"📁 <b>Cʀᴇᴀᴛᴇ Dɪʀᴇᴄᴛᴏʀʏ:</b>\n\nSᴇɴᴅ: <code>/mkdir {rel_path if rel_path != '.' else ''}/FolderName</code>")
-
-    elif data.startswith("fl_"):
-        rel_path = data[3:]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        process_key = f"{owner_id}:{proj_name}:{rel_path}"
-        
-        keyboard = []
-        if process_key in ACTIVE_PROCESSES:
-            keyboard.append([create_btn("🛑 Sᴛᴏᴘ Fɪʟᴇ", cb=f"kill_{owner_id}@{proj_name}:{rel_path}"[:64]), create_btn("🔁 Rᴇsᴛᴀʀᴛ", cb=f"rst_{owner_id}@{proj_name}:{rel_path}"[:64])])
-        else:
-            keyboard.append([create_btn("▶️ Rᴜɴ Fɪʟᴇ", cb=f"run_file_{rel_path}"[:64])])
-            
-        if rel_path.endswith("requirements.txt"):
-            keyboard.insert(0, [create_btn("📦 Install Deps", cb=f"req_inst_{rel_path}"[:64])])
-
-        if rel_path == "collab_audit.log" and owner_id != user_id:
-            keyboard.extend([
-                [create_btn("📖 View", cb=f"viewfl_{rel_path}"[:64]), create_btn("📥 Download", cb=f"dlfl_{rel_path}"[:64])],
-                [create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
-            ])
-        else:
-            keyboard.extend([
-                [create_btn("📖 View", cb=f"viewfl_{rel_path}"[:64]), create_btn("✏️ Edit", cb=f"editfl_{rel_path}"[:64])],
-                [create_btn("🏷 Rename", cb=f"rnfl_{rel_path}"[:64]), create_btn("🗑 Dᴇʟᴇᴛᴇ", cb=f"delfl_{rel_path}"[:64])], 
-                [create_btn("📥 Download", cb=f"dlfl_{rel_path}"[:64]), create_btn("🔙 Bᴀᴄᴋ", cb=f"fm_{os.path.dirname(rel_path) or '.'}"[:64])]
-            ])
-        await callback.answer("File selected!")
-        await callback.message.edit_text(f"📄 <b>Fɪʟᴇ:</b> <code>{rel_path}</code>\n\n<i>Cʜᴏᴏsᴇ ᴀɴ ᴀᴄᴛɪᴏɴ ʙᴇʟᴏᴡ:</i>", reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("req_inst_"):
-        rel_path = data.split("req_inst_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        req_path = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        venv_pip = os.path.join(get_project_dir(owner_id, proj_name), "venv", "bin", "pip")
-        
-        await callback.answer("⏳ Installing dependencies...", show_alert=False)
-        msg = await callback.message.reply_text("⏳ <b>Installing...</b>")
-        await (await asyncio.create_subprocess_shell(f"{venv_pip} install -r {req_path}")).wait()
-        await msg.edit_text("✅ <b>Dependencies installed!</b>")
-
-    # FILE VIEWER & EDITOR 
-    elif data.startswith("viewfl_"):
-        rel_path = data.split("viewfl_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        
-        if not os.path.exists(filepath): return await callback.answer("File not found.", show_alert=True)
-        with open(filepath, "r", encoding="utf-8") as f: content = f.read()
-        
-        if not content.strip(): content = "(Empty File)"
-        chunks = [content[i:i+3500] for i in range(0, len(content), 3500)]
-        VIEW_STATES[user_id] = {"rel_path": rel_path, "chunks": chunks, "page": 0}
-        await callback.answer("Opening file viewer...")
-        await render_view_page(callback, user_id)
-
-    elif data in ["view_prev", "view_next", "view_close"]:
-        state = VIEW_STATES.get(user_id)
-        if not state: return await callback.answer("Session expired.", show_alert=True)
-        if data == "view_close":
-            del VIEW_STATES[user_id]
-            await callback.answer("Viewer closed.")
-            return await callback.message.delete()
-        
-        if data == "view_prev" and state["page"] > 0: state["page"] -= 1
-        elif data == "view_next" and state["page"] < len(state["chunks"]) - 1: state["page"] += 1
-            
-        await callback.answer("Changing page...")
-        await render_view_page(callback, user_id)
-
-    elif data.startswith("editfl_"):
-        rel_path = data.split("editfl_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        
-        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Cᴀɴɴᴏᴛ ᴇᴅɪᴛ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
-            
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        if not os.path.exists(filepath): return await callback.answer("File not found.", show_alert=True)
-            
-        EDIT_STATES[user_id] = {"path": filepath, "rel_path": rel_path, "owner_id": owner_id, "proj_name": proj_name}
-        await callback.answer("Ready for edit.")
-        await callback.message.reply_text(
-            f"✏️ <b>Eᴅɪᴛɪɴɢ:</b> <code>{rel_path}</code>\n\n"
-            "Sᴇɴᴅ ᴛʜᴇ <b>ɴᴇᴡ ᴄᴏᴅᴇ/ᴄᴏɴᴛᴇɴᴛ</b> ғᴏʀ ᴛʜɪs ғɪʟᴇ ʜᴇʀᴇ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ.\n"
-            "<i>(Nᴏᴛᴇ: Tʜɪs ᴡɪʟʟ ᴏᴠᴇʀᴡʀɪᴛᴇ ᴛʜᴇ ᴇɴᴛɪʀᴇ ғɪʟᴇ)</i>\n\n"
-            "Sᴇɴᴅ <code>/cancel</code> ᴛᴏ ᴀʙᴏʀᴛ ᴇᴅɪᴛɪɴɢ."
-        )
-
-    elif data.startswith("rnfl_"):
-        rel_path = data.split("rnfl_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        
-        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Cᴀɴɴᴏᴛ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.", show_alert=True)
-            
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        RENAME_STATES[user_id] = {"path": filepath, "rel_path": rel_path, "owner_id": owner_id, "proj_name": proj_name}
-        await callback.answer("Ready for rename.")
-        await callback.message.reply_text(
-            f"🏷 <b>Rᴇɴᴀᴍɪɴɢ:</b> <code>{rel_path}</code>\n\n"
-            "Sᴇɴᴅ ᴛʜᴇ <b>ɴᴇᴡ ɴᴀᴍᴇ</b> ғᴏʀ ᴛʜɪs ғɪʟᴇ ʜᴇʀᴇ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ.\n"
-            "Sᴇɴᴅ <code>/cancel</code> ᴛᴏ ᴀʙᴏʀᴛ."
-        )
-
-    elif data.startswith("run_file_"):
-        await callback.answer("Starting Process...", show_alert=False)
-        await callback.message.delete()
-        await start_process(client, callback.message.chat.id, user_id, data.split("run_file_")[1], action="deploy")
-        
-    elif data.startswith("rst_"):
-        parts = data.split("rst_")[1].split(":")
-        await callback.answer("Restarting Process...", show_alert=False)
-        await callback.message.delete()
-        await restart_process(client, callback.message.chat.id, user_id, parts[0], parts[1])
-
-    elif data == "menu_stop":
-        active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.", show_alert=True)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        
-        running_keys = [k for k, p in ACTIVE_PROCESSES.items() if k.startswith(f"{owner_id}:{proj_name}:") and p.returncode is None]
-        if not running_keys: return await callback.answer("⚠️ Nᴏ ᴘʀᴏᴄᴇssᴇs ᴀʀᴇ ʀᴜɴɴɪɴɢ ɪɴ ᴛʜɪs ᴡᴏʀᴋsᴘᴀᴄᴇ.", show_alert=True)
-            
-        keyboard = []
-        for k in running_keys:
-            path = k.split(":", 2)[2]
-            keyboard.append([create_btn(f"🛑 Stop {path}", cb=f"kill_{owner_id}@{proj_name}:{path}"[:64])])
-        keyboard.append([create_btn("🔙 Bᴀᴄᴋ ᴛᴏ Mᴇɴᴜ", cb="menu_main")])
-        
-        await callback.answer("Select process to stop...")
-        await callback.message.edit_text("🛑 <b>Sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴄᴇss ᴛᴏ sᴛᴏᴘ:</b>", reply_markup=InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("kill_"):
-        parts = data.split("_", 1)[1].split(":")
-        owner_id, proj_name = resolve_project_owner(user_id, parts[0])
-        process_key = f"{owner_id}:{proj_name}:{parts[1]}"
-        
-        if process_key in ACTIVE_PROCESSES:
-            await callback.answer("Killing process...", show_alert=False)
-            anim = "🛑 <b>𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...</b>\n"
-            await callback.message.edit_text(anim)
-            await asyncio.sleep(0.3)
-            anim += "└─ sending termination signals...\n"
-            await callback.message.edit_text(anim)
-            
-            ACTIVE_PROCESSES[process_key].terminate()
-            ACTIVE_PROCESSES.pop(process_key, None)
-            RUNNING_SCRIPTS.pop(process_key, None)
-            save_running_state()
-            log_collab_event(owner_id, proj_name, user_id, f"Stopped execution: {parts[1]}")
-            
-            await asyncio.sleep(0.3)
-            anim += "└─ process killed ✓\n\n📴 <b>𝗦𝗧𝗢𝗣𝗣𝗘𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟𝗟𝗬 ✓</b>"
-            await callback.message.edit_text(anim)
-            await asyncio.sleep(1.5)
-            
-            callback.data = "menu_main"
-            await handle_callbacks(client, callback)
-        else: await callback.answer("⚠️ Nᴏᴛ ʀᴜɴɴɪɴɢ.", show_alert=True)
-
-    elif data.startswith("delfl_"):
-        rel_path = data.split("delfl_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        
-        if rel_path == "collab_audit.log" and owner_id != user_id: return await callback.answer("❌ Oɴʟʏ ᴛʜᴇ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴛʜɪs.", show_alert=True)
-            
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        if os.path.exists(filepath):
-            os.remove(filepath)
-            log_collab_event(owner_id, proj_name, user_id, f"Deleted file: {rel_path}")
-            await callback.answer("✅ Dᴇʟᴇᴛᴇᴅ!", show_alert=True)
-        else: await callback.answer("❌ Nᴏᴛ ғᴏᴜɴᴅ.", show_alert=True)
-        callback.data = f"fm_{os.path.dirname(rel_path) or '.'}"
-        await handle_callbacks(client, callback)
-
-    elif data.startswith("dlfl_"):
-        rel_path = data.split("dlfl_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        if os.path.exists(filepath):
-            await callback.answer("Sending document...")
-            await callback.message.reply_document(document=filepath)
-        else: await callback.answer("❌ Fɪʟᴇ ɴᴏᴛ ғᴏᴜɴᴅ.", show_alert=True)
-        
-    elif data.startswith("deldir_"):
-        rel_path = data.split("deldir_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        dirpath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-        if os.path.exists(dirpath):
-            shutil.rmtree(dirpath)
-            log_collab_event(owner_id, proj_name, user_id, f"Deleted folder: {rel_path}")
-            await callback.answer("✅ Fᴏʟᴅᴇʀ ᴅᴇʟᴇᴛᴇᴅ!", show_alert=True)
-        else: await callback.answer("❌ Nᴏᴛ ғᴏᴜɴᴅ.", show_alert=True)
-        callback.data = f"fm_{os.path.dirname(rel_path) or '.'}"
-        await handle_callbacks(client, callback)
-
-    # DASHBOARD
-    elif data.startswith("dash_"):
-        if user_id not in ADMIN_IDS: return await callback.answer("❌ Admin Only", show_alert=True)
-        view = "system" if "sys" in data else "files"
-        await callback.answer("Loading dashboard...")
-        try: await callback.message.edit_text(await generate_dashboard_text(client, view=view), reply_markup=InlineKeyboardMarkup([
-            [create_btn("⚙️ Sʏsᴛᴇᴍ", cb="dash_sys"), create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="dash_files")],
-            [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"dash_refresh_{view}")], [create_btn("🔙 Mᴀɪɴ Mᴇɴᴜ", cb="menu_main")]
-        ]))
-        except: pass
-
-    elif data == "menu_logs":
-        active_proj_str = db.get_active_project(user_id)
-        if not active_proj_str: return await callback.answer("❌ Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ!", show_alert=True)
-        await callback.answer("Loading log options...")
-        await callback.message.edit_text("📜 <b>Sᴇʟᴇᴄᴛ Lᴏɢ Tʏᴘᴇ:</b>", reply_markup=InlineKeyboardMarkup([
-            [create_btn("📜 System Log (run.log)", cb="refresh_log_run.log")],
-            [create_btn("🤝 Collab Audit Logs", cb="refresh_log_collab_audit.log")],
-            [create_btn("🔙 Menu", cb="menu_main")]
-        ]))
-
-    elif data.startswith("refresh_log_"):
-        log_filename = data.split("refresh_log_")[1]
-        active_proj_str = db.get_active_project(user_id)
-        owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-        log_file = os.path.join(get_project_dir(owner_id, proj_name), log_filename)
-        
-        if not os.path.exists(log_file): return await callback.answer("❌ Lᴏɢ ғɪʟᴇ ᴇᴍᴘᴛʏ ᴏʀ ᴍɪssɪɴɢ.", show_alert=True)
-        with open(log_file, "r", encoding="utf-8") as f: lines = f.readlines()
-        tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
-        
-        try:
-            header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
-            log_body = safe_html_log(tail[-3800:])
-            final_text = f"{header_text}<pre><code class='language-bash'>{log_body}</code></pre>"
-            
-            await callback.message.edit_text(final_text, reply_markup=InlineKeyboardMarkup([
-                [create_btn("🔄 Rᴇғʀᴇsʜ", cb=f"refresh_log_{log_filename}"), create_btn("🔙 Bᴀᴄᴋ", cb="menu_logs")]
-            ]))
-            await callback.answer("✅ Rᴇғʀᴇsʜᴇᴅ!")
-        except: await callback.answer("⚠️ Nᴏ ɴᴇᴡ ʟᴏɢs.", show_alert=False)
-
-    elif data == "menu_help":
-        txt = (
-            "🆘 <b>Hᴇʟᴘ Mᴇssᴀɢᴇ & Gᴜɪᴅᴇ</b>\n\n"
-            "1️⃣ <code>/newproject [name]</code> : Cʀᴇᴀᴛᴇ ғᴏʟᴅᴇʀ.\n"
-            "2️⃣ <code>/deleteproject [name]</code> : Wɪᴘᴇ ᴘʀᴏᴊᴇᴄᴛ.\n"
-            "3️⃣ <code>/run [file.py]</code> : Exᴇᴄᴜᴛᴇ ғɪʟᴇ.\n"
-            "4️⃣ <code>/input [text]</code> : Sᴇɴᴅ ᴅᴀᴛᴀ ᴛᴏ ᴄᴏɴsᴏʟᴇ.\n"
-            "5️⃣ <code>/rename [old] [new]</code> : Rᴇɴᴀᴍᴇ ғɪʟᴇ.\n"
-            "6️⃣ <code>/clone [URL]</code> : Cʟᴏɴᴇ GɪᴛHᴜʙ Rᴇᴘᴏ.\n"
-            "7️⃣ <code>/backup_proj</code> : Dᴏᴡɴʟᴏᴀᴅ Wᴏʀᴋsᴘᴀᴄᴇ ZIP.\n"
-            "8️⃣ <code>/addcollab [proj] [uid]</code> : Iɴᴠɪᴛᴇ Usᴇʀ.\n"
-            "9️⃣ <code>/collabs</code> : Vɪᴇᴡ Cᴏʟʟᴀʙ Iɴғᴏ.\n"
-            "🔟 <code>/myfiles</code> : Gʀᴀᴘʜɪᴄᴀʟ Fɪʟᴇ Mᴀɴᴀɢᴇʀ.\n"
-            "📂 <code>/deletefile [path]</code> : Dᴇʟᴇᴛᴇ sᴘᴇᴄɪғɪᴄ ғɪʟᴇ."
-        )
-        if user_id in ADMIN_IDS:
-            txt += (
-                "\n\n👑 <b>Aᴅᴍɪɴ Cᴏᴍᴍᴀɴᴅs:</b>\n"
-                "🛠 <code>/maintenance</code> : Tᴏɢɢʟᴇ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ\n"
-                "🛡 <code>/backup</code> : Mᴀɴᴜᴀʟ Cʟᴏᴜᴅ Bᴀᴄᴋᴜᴘ\n"
-                "⏱ <code>/setbackup [mins]</code> : Aᴜᴛᴏ-Bᴀᴄᴋᴜᴘ Iɴᴛᴇʀᴠᴀʟ\n"
-                "📢 <code>/broadcast [msg]</code> : Aɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ\n"
-                "📊 <code>/dashboard</code> : Sʏsᴛᴇᴍ Vɪᴛᴀʟs\n"
-                "🛑 <code>/admin_stop [uid] [proj] [file]</code>\n"
-                "🗑 <code>/admin_deleteproj [uid] [proj]</code>"
-            )
-        await callback.answer("Loading Help Guide...")
-        await callback.message.edit_text(txt, reply_markup=InlineKeyboardMarkup([[create_btn("🔙 Bᴀᴄᴋ", cb="menu_main")]]))
-
-    elif data.startswith("set_proj_"):
-        db.set_active_project(user_id, data.split("set_proj_")[1])
-        await callback.answer(f"Workspace set to {data.split('set_proj_')[1]}")
-        await callback.message.edit_text(f"✅ <b>Wᴏʀᴋsᴘᴀᴄᴇ Sᴇᴛ:</b> <code>{data.split('set_proj_')[1]}</code>")
-
-# ==========================================
-# 8. ALL BOT COMMANDS
-# ==========================================
-@app.on_message(filters.command("start"))
-async def start_cmd(client: Client, message: Message): await send_main_menu(message)
-
-@app.on_message(filters.command("maintenance") & filters.user(ADMIN_IDS))
-async def cmd_maintenance(client: Client, message: Message): await message.reply_text(get_maintenance_text(), reply_markup=get_maintenance_keyboard())
-
-@app.on_message(filters.command("backup") & filters.user(ADMIN_IDS))
-async def manual_backup_cmd(client: Client, message: Message):
-    msg = await message.reply_text("⏳ <b>Gᴇɴᴇʀᴀᴛɪɴɢ Cʟᴏᴜᴅ Bᴀᴄᴋᴜᴘ...</b>")
-    await perform_backup(client, msg)
-
-@app.on_message(filters.command("setbackup") & filters.user(ADMIN_IDS))
-async def set_backup_cmd(client: Client, message: Message):
-    global BACKUP_INTERVAL_MINS
-    if len(message.command) < 2 or not message.command[1].isdigit(): return await message.reply_text("Usaɢᴇ: <code>/setbackup [minutes]</code>")
-    BACKUP_INTERVAL_MINS = int(message.command[1])
-    with open("backup_config.json", "w") as f: json.dump({"interval": BACKUP_INTERVAL_MINS}, f)
-    await message.reply_text(f"✅ <b>Aᴜᴛᴏ-Bᴀᴄᴋᴜᴘ ɪɴᴛᴇʀᴠᴀʟ sᴇᴛ ᴛᴏ {BACKUP_INTERVAL_MINS} ᴍɪɴᴜᴛᴇs.</b>")
-
-@app.on_message(filters.command(["dashboard", "stats"]) & filters.user(ADMIN_IDS))
-async def cloud_os_dashboard(client: Client, message: Message):
-    msg = await message.reply_text("🔄 Fetching System Vitals...")
-    await msg.edit_text(await generate_dashboard_text(client, "system"), reply_markup=InlineKeyboardMarkup([[create_btn("⚙️ Sʏsᴛᴇᴍ", cb="dash_sys"), create_btn("📂 Fɪʟᴇ Mᴀɴᴀɢᴇʀ", cb="dash_files")], [create_btn("🔄 Rᴇғʀᴇsʜ", cb="dash_refresh_system")]]))
-
-@app.on_message(filters.command("broadcast") & filters.user(ADMIN_IDS))
-async def admin_broadcast(client: Client, message: Message):
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/broadcast [msg]</code>")
-    text = message.text.split(None, 1)[1]
-    for u in db.get_all_users():
-        try: await client.send_message(u, f"📢 <b>Bʏᴛᴇ Hᴏsᴛ Bʀᴏᴀᴅᴄᴀsᴛ</b>\n\n{text}")
-        except Exception: pass
-    await message.reply_text("✅ <b>Bʀᴏᴀᴅᴄᴀsᴛ sᴇɴᴛ.</b>")
-
-@app.on_message(filters.command("admin_active") & filters.user(ADMIN_IDS))
-async def admin_active_cmd(client: Client, message: Message):
-    running = [k for k, p in ACTIVE_PROCESSES.items() if p.returncode is None]
-    if not running: return await message.reply_text("⚠️ <b>Nᴏ ᴘʀᴏᴄᴇssᴇs ᴀʀᴇ ʀᴜɴɴɪɴɢ ɢʟᴏʙᴀʟʟʏ.</b>")
-    text = "🌐 <b>Gʟᴏʙᴀʟ Rᴜɴɴɪɴɢ Pʀᴏᴄᴇssᴇs:</b>\n\n"
-    for i, k in enumerate(running):
-        uid, proj, path = k.split(":", 2)
-        text += f"{i+1}. 👤 <code>{uid}</code> | 📁 <code>{proj}</code> | 📄 <code>{path}</code>\n   🛑 <code>/admin_stop {uid} {proj} {path}</code>\n\n"
-    await message.reply_text(text)
-
-@app.on_message(filters.command("admin_stop") & filters.user(ADMIN_IDS))
-async def admin_stop_cmd(client: Client, message: Message):
-    if len(message.command) < 4: return await message.reply_text("Usaɢᴇ: <code>/admin_stop [uid] [project] [file]</code>")
-    process_key = f"{message.command[1]}:{message.command[2]}:{message.command[3]}"
-    if process_key in ACTIVE_PROCESSES and ACTIVE_PROCESSES[process_key].returncode is None:
-        ACTIVE_PROCESSES[process_key].terminate()
-        ACTIVE_PROCESSES.pop(process_key, None)
-        RUNNING_SCRIPTS.pop(process_key, None)
-        save_running_state()
-        await message.reply_text(f"✅ 🛑 <b>Sᴛᴏᴘᴘᴇᴅ <code>{message.command[3]}</code> ғᴏʀ Usᴇʀ <code>{message.command[1]}</code>.</b>")
-    else: await message.reply_text("❌ <b>Pʀᴏᴄᴇss ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-
-@app.on_message(filters.command("admin_projects") & filters.user(ADMIN_IDS))
-async def admin_projects_cmd(client: Client, message: Message):
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/admin_projects [user_id]</code>")
-    target_uid = message.command[1]
-    user_dir = get_user_dir(target_uid)
-    projects = [f for f in os.listdir(user_dir) if os.path.isdir(os.path.join(user_dir, f))] if os.path.exists(user_dir) else []
-    if not projects: return await message.reply_text("❌ <b>Usᴇʀ ʜᴀs ɴᴏ ᴘʀᴏᴊᴇᴄᴛs.</b>")
-    text = f"🗂 <b>Pʀᴏᴊᴇᴄᴛs ғᴏʀ Usᴇʀ <code>{target_uid}</code>:</b>\n\n"
-    for p in projects: text += f"📁 <code>{p}</code>\n   🗑 <code>/admin_deleteproj {target_uid} {p}</code>\n\n"
-    await message.reply_text(text)
-
-@app.on_message(filters.command("admin_deleteproj") & filters.user(ADMIN_IDS))
-async def admin_deleteproj_cmd(client: Client, message: Message):
-    if len(message.command) < 3: return await message.reply_text("Usaɢᴇ: <code>/admin_deleteproj [user_id] [project]</code>")
-    target_uid, target_proj = message.command[1], message.command[2]
-    project_dir = get_project_dir(target_uid, target_proj)
-    if os.path.exists(project_dir):
-        shutil.rmtree(project_dir)
-        await message.reply_text(f"✅ <b>Pʀᴏᴊᴇᴄᴛ <code>{target_proj}</code> ᴏғ Usᴇʀ <code>{target_uid}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
-    else: await message.reply_text("❌ <b>Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-
-@app.on_message(filters.command("collabs"))
-async def view_collabs(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    
-    collabs = get_collabs()
-    collab_users = collabs.get(f"{owner_id}:{proj_name}", [])
-    text = f"👥 <b>Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴғᴏ:</b> <code>{proj_name}</code>\n━━━━━━━━━━━━━━━━━━━━\n👑 <b>Oᴡɴᴇʀ:</b> <code>{owner_id}</code>\n\n"
-    if collab_users:
-        text += "🤝 <b>Cᴏʟʟᴀʙᴏʀᴀᴛᴏʀs:</b>\n"
-        for cu in collab_users: text += f" ├─ <code>{cu}</code>\n"
-    else: text += "<i>(No collaborators added)</i>\n"
-    await message.reply_text(text)
-
-@app.on_message(filters.command("addcollab"))
-async def add_collab(client: Client, message: Message):
-    if len(message.command) < 3: return await message.reply_text("Usaɢᴇ: <code>/addcollab [project_name] [user_id]</code>")
-    proj_name = message.command[1]
-    user_id = message.from_user.id
-    
-    try: collab_id = int(message.command[2])
-    except ValueError: return await message.reply_text("❌ <b>Iɴᴠᴀʟɪᴅ Usᴇʀ ID.</b>")
-        
-    if not os.path.exists(get_project_dir(user_id, proj_name)): return await message.reply_text("❌ <b>Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-        
-    invite_id = uuid.uuid4().hex[:8]
-    PENDING_INVITES[invite_id] = {"collab_id": collab_id, "owner_id": user_id, "proj_name": proj_name}
-    kb = InlineKeyboardMarkup([
-        [create_btn("✅ Accept", cb=f"collab_acc_{invite_id}"), create_btn("❌ Reject", cb=f"collab_rej_{invite_id}")]
-    ])
+def _read_text(path: str) -> str | None:
     try:
-        await client.send_message(collab_id, f"🤝 <b>Cᴏʟʟᴀʙᴏʀᴀᴛɪᴏɴ Iɴᴠɪᴛᴇ!</b>\n\nUsᴇʀ <code>{user_id}</code> ʜᴀs ɪɴᴠɪᴛᴇᴅ ʏᴏᴜ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇɪʀ ᴡᴏʀᴋsᴘᴀᴄᴇ: <code>{proj_name}</code>.", reply_markup=kb)
-        await message.reply_text(f"⏳ <b>Iɴᴠɪᴛᴀᴛɪᴏɴ sᴇɴᴛ ᴛᴏ <code>{collab_id}</code> ᴘᴇɴᴅɪɴɢ ᴀᴄᴄᴇᴘᴛᴀɴᴄᴇ.</b>")
-    except Exception as e: await message.reply_text(f"❌ <b>Cᴏᴜʟᴅ ɴᴏᴛ sᴇɴᴅ ɪɴᴠɪᴛᴇ:</b>\n<code>{safe_html_log(e)}</code>")
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
 
-@app.on_message(filters.command("remcollab"))
-async def rem_collab(client: Client, message: Message):
-    if len(message.command) < 3: return await message.reply_text("Usaɢᴇ: <code>/remcollab [project_name] [user_id]</code>")
-    collabs = get_collabs()
-    key = f"{message.from_user.id}:{message.command[1]}"
-    if key in collabs and int(message.command[2]) in collabs[key]:
-        collabs[key].remove(int(message.command[2]))
-        save_collabs(collabs)
-        await message.reply_text(f"🚫 <b>Usᴇʀ <code>{message.command[2]}</code> ʀᴇᴍᴏᴠᴇᴅ ғʀᴏᴍ <code>{message.command[1]}</code>.</b>")
-    else: await message.reply_text("❌ <b>Usᴇʀ ɪs ɴᴏᴛ ᴀ ᴄᴏʟʟᴀʙᴏʀᴀᴛᴏʀ.</b>")
 
-@app.on_message(filters.command("newproject"))
-async def create_project(client: Client, message: Message):
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/newproject [name]</code>")
-    proj = message.command[1]
-    dir_path = get_project_dir(message.from_user.id, proj)
-    if os.path.exists(dir_path): return await message.reply_text("⚠️ <b>Pʀᴏᴊᴇᴄᴛ ᴇxɪsᴛs!</b>")
-    os.makedirs(dir_path, exist_ok=True)
-    await (await asyncio.create_subprocess_shell(f"python3 -m venv {os.path.join(dir_path, 'venv')}")).wait()
-    db.set_active_project(message.from_user.id, proj)
-    await message.reply_text(f"✅ <b>Bʏᴛᴇ Hᴏsᴛ Pʀᴏᴊᴇᴄᴛ <code>{proj}</code> ᴄʀᴇᴀᴛᴇᴅ!</b>")
+def _write_text(path: str, text: str | None) -> None:
+    if text:
+        with contextlib.suppress(OSError):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
 
-@app.on_message(filters.command(["deleteproject", "rmproject"]))
-async def cmd_delete_project(client: Client, message: Message):
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/deleteproject [name]</code>")
-    project_name = message.command[1]
-    user_id = message.from_user.id
-    project_dir = get_project_dir(user_id, project_name)
-    if os.path.exists(project_dir) and os.path.isdir(project_dir):
-        to_kill = [k for k in ACTIVE_PROCESSES.keys() if k.startswith(f"{user_id}:{project_name}:")]
-        for k in to_kill:
-            if ACTIVE_PROCESSES[k].returncode is None: ACTIVE_PROCESSES[k].terminate()
-            ACTIVE_PROCESSES.pop(k, None)
-            RUNNING_SCRIPTS.pop(k, None)
-        if to_kill: save_running_state()
-        shutil.rmtree(project_dir)
-        collabs = get_collabs()
-        if f"{user_id}:{project_name}" in collabs:
-            del collabs[f"{user_id}:{project_name}"]
-            save_collabs(collabs)
-        if db.get_active_project(user_id) == project_name: db.set_active_project(user_id, None)
-        await message.reply_text(f"✅ <b>Pʀᴏᴊᴇᴄᴛ <code>{project_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
-    else: await message.reply_text("❌ <b>Pʀᴏᴊᴇᴄᴛ ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
 
-@app.on_message(filters.command(["deletefile", "rmfile"]))
-async def delete_file_cmd(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/deletefile [path/to/file]</code>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    rel_path = message.command[1]
-    if rel_path == "collab_audit.log" and user_id != owner_id: return await message.reply_text("❌ <b>Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ᴅᴇʟᴇᴛᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.</b>")
-    filepath = os.path.join(get_project_dir(owner_id, proj_name), rel_path)
-    if os.path.exists(filepath):
-        os.remove(filepath)
-        log_collab_event(owner_id, proj_name, user_id, f"Deleted file via command: {rel_path}")
-        await message.reply_text(f"✅ <b>Dᴇʟᴇᴛᴇᴅ <code>{rel_path}</code>.</b>")
-    else: await message.reply_text("❌ <b>Fɪʟᴇ ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-
-@app.on_message(filters.command("myprojects"))
-async def my_projects_cmd(client: Client, message: Message):
-    await render_projects(client, message, message.from_user.id, is_cb=False)
-
-@app.on_message(filters.command("clone"))
-async def clone_repo(client: Client, message: Message):
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/clone [url]</code>")
-    url = message.command[1].split("/tree/")[0]
-    name = re.sub(r'[^a-zA-Z0-9\-]', '-', url.rstrip("/").split("/")[-1].replace(".git", ""))
-    project_dir = get_project_dir(message.from_user.id, name)
-    if os.path.exists(project_dir): return await message.reply_text(f"⚠️ <b>Pʀᴏᴊᴇᴄᴛ <code>{name}</code> ᴇxɪsᴛs!</b>")
-    msg = await message.reply_text(f"⏳ <b>Cʟᴏɴɪɴɢ <code>{name}</code>...</b>")
-    proc = await asyncio.create_subprocess_shell(f"git clone {url} {project_dir}", stderr=asyncio.subprocess.PIPE)
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0: return await msg.edit_text(f"❌ <b>Fᴀɪʟᴇᴅ.</b>\n<code>{safe_html_log(stderr.decode('utf-8').strip())}</code>")
-    await msg.edit_text(f"⏳ <b>Cʀᴇᴀᴛɪɴɢ ᴠɪʀᴛᴜᴀʟ ᴇɴᴠɪʀᴏɴᴍᴇɴᴛ...</b>")
-    await (await asyncio.create_subprocess_shell(f"python3 -m venv {os.path.join(project_dir, 'venv')}")).wait()
-    db.set_active_project(message.from_user.id, name)
-    await msg.edit_text(f"✅ <b>Cʟᴏɴᴇᴅ <code>{name}</code>!</b>")
-
-@app.on_message(filters.command("run"))
-async def run_project(client: Client, message: Message):
-    await start_process(client, message.chat.id, message.from_user.id, message.command[1] if len(message.command) > 1 else "main.py", action="deploy")
-
-@app.on_message(filters.command("restart"))
-async def restart_cmd(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/restart [filename.py]</code>")
-    await restart_process(client, message.chat.id, user_id, active_proj_str, message.command[1])
-
-@app.on_message(filters.command("stop"))
-async def stop_process_cmd(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    
-    running_keys = [k for k, p in ACTIVE_PROCESSES.items() if k.startswith(f"{owner_id}:{proj_name}:") and p.returncode is None]
-    if not running_keys: return await message.reply_text("⚠️ <b>Nᴏ ᴘʀᴏᴄᴇssᴇs ᴀʀᴇ ʀᴜɴɴɪɴɢ ɪɴ ᴛʜɪs ᴡᴏʀᴋsᴘᴀᴄᴇ.</b>")
-        
-    if len(message.command) > 1:
-        target = message.command[1]
-        matches = [k for k in running_keys if k.endswith(f":{target}")]
-        if not matches: return await message.reply_text(f"❌ <b>Nᴏ ʀᴜɴɴɪɴɢ ᴘʀᴏᴄᴇss ғᴏᴜɴᴅ ᴍᴀᴛᴄʜɪɴɢ <code>{target}</code>.</b>")
-        
-        msg = await message.reply_text("🛑 <b>𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...</b>\n")
-        await asyncio.sleep(0.3)
-        anim = "🛑 <b>𝗦𝗧𝗢𝗣𝗣𝗜𝗡𝗚 𝗖𝗢𝗡𝗧𝗔𝗜𝗡𝗘𝗥...</b>\n└─ sending termination signals...\n"
-        await msg.edit_text(anim)
-        
-        for m in matches:
-            ACTIVE_PROCESSES[m].terminate()
-            ACTIVE_PROCESSES.pop(m, None)
-            RUNNING_SCRIPTS.pop(m, None)
-        save_running_state()
-        log_collab_event(owner_id, proj_name, user_id, f"Stopped execution: {target}")
-        
-        await asyncio.sleep(0.3)
-        anim += "└─ process killed ✓\n\n📴 <b>𝗦𝗧𝗢𝗣𝗣𝗘𝗗 𝗦𝗨𝗖𝗖𝗘𝗦𝗦𝗙𝗨𝗟𝗟𝗬 ✓</b>"
-        return await msg.edit_text(anim)
-        
-    keyboard = []
-    for k in running_keys:
-        path = k.split(":", 2)[2]
-        keyboard.append([create_btn(f"🛑 Stop {path}", cb=f"kill_{owner_id}@{proj_name}:{path}"[:64])])
-    keyboard.append([create_btn("🔙 Cᴀɴᴄᴇʟ", cb="menu_main")])
-    await message.reply_text("🛑 <b>Sᴇʟᴇᴄᴛ ᴘʀᴏᴄᴇss ᴛᴏ sᴛᴏ stop:</b>", reply_markup=InlineKeyboardMarkup(keyboard))
-
-@app.on_message(filters.command("input"))
-async def send_input(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    
-    running = [k for k, p in ACTIVE_PROCESSES.items() if k.startswith(f"{owner_id}:{proj_name}:") and p.returncode is None]
-    if not running: return await message.reply_text("❌ <b>Nᴏ ᴘʀᴏᴄᴇssᴇs ᴀʀᴇ ʀᴜɴɴɪɴɢ ɪɴ ᴛʜɪs ᴡᴏʀᴋsᴘᴀᴄᴇ.</b>")
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/input [text]</code> ᴏʀ <code>/input [filename.py] [text]</code>")
-    
-    target_process = None
-    if len(running) == 1:
-        target_process = ACTIVE_PROCESSES[running[0]]
-        input_text = message.text.split(None, 1)[1]
+async def ensure_env(chat_id, pdir: str) -> None:
+    """Create the venv if missing. Requirements are installed only when requirements.txt changed
+    (its hash is cached inside the venv), so a normal restart skips pip entirely."""
+    venv = os.path.join(pdir, "venv")
+    pip = [venv_python(pdir), "-m", "pip"]
+    if not os.path.exists(venv):
+        m = await say(chat_id, "⚙️ Rebuilding environment…")
+        await run_cmd(sys.executable, "-m", "venv", venv, timeout=300)
+        if m:
+            with contextlib.suppress(TelegramAPIError):
+                await m.delete()
+    req = os.path.join(pdir, "requirements.txt")
+    stamp = os.path.join(venv, ".req_hash")
+    m = None
+    if os.path.exists(req):
+        digest = await asyncio.to_thread(_file_digest, req)
+        if digest and digest == _read_text(stamp):
+            return                                           # unchanged -> fast start
+        m = await say(chat_id, "📦 <code>requirements.txt</code> found — installing…")
+        rc, out = await run_cmd(*pip, "install", "-r", req, cwd=pdir)
+        if rc != 0:
+            await say(chat_id, f"⚠️ Some requirements failed:\n<pre>{esc(out[-700:])}</pre>")
+        else:
+            _write_text(stamp, digest)
     else:
-        arg1 = message.command[1]
-        matches = [k for k in running if k.endswith(f":{arg1}")]
-        if matches and len(message.command) > 2:
-            target_process = ACTIVE_PROCESSES[matches[0]]
-            input_text = message.text.split(None, 2)[2]
-        else: return await message.reply_text("⚠️ <b>Mᴜʟᴛɪᴘʟᴇ ᴘʀᴏᴄᴇssᴇs ʀᴜɴɴɪɴɢ. Pʟᴇᴀsᴇ sᴘᴇᴄɪғʏ: <code>/input [filename.py] [text]</code></b>")
-    
-    target_process.stdin.write((input_text + "\n").encode('utf-8'))
-    await target_process.stdin.drain()
-    await message.reply_text(f"⌨️ <b>Sᴇɴᴛ ɪɴᴘᴜᴛ sᴜᴄᴄᴇssғᴜʟʟʏ.</b>")
+        m = await say(chat_id, "🔍 No <code>requirements.txt</code> — scanning imports…")
+        pipreqs = os.path.abspath(os.path.join(pdir, "venv", "bin", "pipreqs"))
+        if not os.path.exists(pipreqs):
+            await run_cmd(*pip, "install", "pipreqs", cwd=pdir)
+        await run_cmd(pipreqs, pdir, "--force", "--ignore", "venv", timeout=300)
+        await run_cmd(*pip, "uninstall", "-y", "pipreqs", "yarg", "docopt", cwd=pdir)   # keep the venv small
+        if os.path.exists(req):
+            rc, _ = await run_cmd(*pip, "install", "-r", req, cwd=pdir)
+            if rc == 0:
+                _write_text(stamp, await asyncio.to_thread(_file_digest, req))
+    if m:
+        with contextlib.suppress(TelegramAPIError):
+            await m.delete()
 
-@app.on_message(filters.command("logs"))
-async def check_logs(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ sᴇʟᴇᴄᴛᴇᴅ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
 
-    log_filename = message.command[1] if len(message.command) > 1 else "run.log"
-    log_file = os.path.join(get_project_dir(owner_id, proj_name), log_filename)
+async def start_process(chat_id, uid, project: str, rel: str, attempted: set | None = None,
+                        quiet: bool = False) -> None:
+    attempted = attempted if attempted is not None else set()
+    key = f"{uid}:{project}:{rel}"
+    pdir = project_dir(uid, project)
+    entry = safe_join(pdir, rel)
+    if not entry or not os.path.isfile(entry):
+        return void(await say(chat_id, f"❌ <code>{esc(rel)}</code> not found in <code>{esc(project)}</code>."))
+    if is_running(key) or key in STARTING:
+        return void(await say(chat_id, f"⚠️ <code>{esc(rel)}</code> is already running in this project!"))
+    STARTING.add(key)
+    try:
+        async with env_lock():
+            await ensure_env(chat_id, pdir)
+        env = {k: v for k, v in os.environ.items() if k != "BOT_TOKEN"}   # scripts never see panel secrets
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"      # no __pycache__ written next to your code
+        env["MALLOC_ARENA_MAX"] = "2"             # glibc: far less RAM per Python process
+        env.update(PIP_ENV)
+        proc = await asyncio.create_subprocess_exec(
+            venv_python(pdir), "-u", entry, cwd=os.path.abspath(pdir), env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True, limit=1 << 18,
+        )
+        _deprioritize(proc.pid)
+        ACTIVE_PROCESSES[key] = proc
+        RUNNING_SCRIPTS[key] = f"{project}/{rel}"
+        START_TIMES[key] = time.time()
+        save_running_state()
+        spawn(read_stdout(proc, chat_id, uid, project, rel, attempted))
+    except Exception as exc:
+        log.exception("start failed")
+        return void(await say(chat_id, f"❌ Could not start <code>{esc(rel)}</code>:\n<pre>{esc(exc)}</pre>"))
+    finally:
+        STARTING.discard(key)
 
-    if not os.path.exists(log_file): return await message.reply_text(f"❌ <b>Nᴏ ʟᴏɢs ғᴏᴜɴᴅ ɪɴ <code>{log_filename}</code>.</b>")
+    if quiet:
+        return
+    r = (Rich().h(3, "▶️ Started").p(code(f"{project}/{rel}"))
+         .footer(f"PID {proc.pid} · logs are recorded silently — tap Refresh to view"))
+    await ui.send(bot, chat_id, r, kb(
+        [btn("🔄 Refresh Live Logs", Log(a="r", f="run.log").pack(), PRIMARY)],
+        [btn("🛑 Stop Process", Kill(p=R(project), r=R(rel)).pack(), DANGER)],
+    ))
 
-    with open(log_file, "r", encoding="utf-8") as f: lines = f.readlines()
-    tail = "".join(lines[-25:]) or "(Eᴍᴘᴛʏ)"
-    
-    kb = InlineKeyboardMarkup([[create_btn("🔄 Rᴇғʀᴇsʜ Lᴏɢs", cb=f"refresh_log_{log_filename}")]])
-    header_text = f"📜 <b>Lᴏɢs ғᴏʀ</b> <code>{log_filename}</code>:\n"
-    log_body = safe_html_log(tail[-3800:])
-    final_text = f"{header_text}<pre><code class='language-bash'>{log_body}</code></pre>"
-    await message.reply_text(final_text, reply_markup=kb)
 
-@app.on_message(filters.command(["export", "backup_proj", "download"]))
-async def export_project(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ sᴇʟᴇᴄᴛᴇᴅ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    project_dir = get_project_dir(owner_id, proj_name)
-    zip_path = f"{proj_name}.zip"
-    msg = await message.reply_text("⏳ <b>Cʀᴇᴀᴛɪɴɢ ZIP...</b>")
-    
-    def _export_zip():
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            for root, _, files in os.walk(project_dir):
-                if 'venv' in root or '__pycache__' in root or '.git' in root: continue
-                for file in files: zipf.write(os.path.join(root, file), os.path.relpath(os.path.join(root, file), project_dir))
-    await asyncio.to_thread(_export_zip)
-    await msg.edit_text("📤 <b>Uᴘʟᴏᴀᴅɪɴɢ...</b>")
-    await message.reply_document(document=zip_path, caption=f"📦 <b>Wᴏʀᴋsᴘᴀᴄᴇ Bᴀᴄᴋᴜᴘ:</b> <code>{proj_name}</code>")
-    os.remove(zip_path)
+def void(_=None) -> None:
+    return None
 
-@app.on_message(filters.command("import"))
-async def import_project(client: Client, message: Message):
-    await message.reply_text("📥 <b>Hᴏᴡ ᴛᴏ Iᴍᴘᴏʀᴛ:</b>\n1️⃣ Usᴇ <code>/newproject [name]</code>\n2️⃣ Sᴇɴᴅ ᴍᴇ ᴛʜᴇ <code>.zip</code> ғɪʟᴇ ᴅɪʀᴇᴄᴛʟʏ ɪɴ ᴄʜᴀᴛ.")
 
-@app.on_message(filters.command("rename"))
-async def rename_item(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    if len(message.command) < 3: return await message.reply_text("Usaɢᴇ: <code>/rename [old] [new]</code>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    old_name, new_name = message.command[1], message.command[2]
-    
-    if old_name == "collab_audit.log" and owner_id != user_id: return await message.reply_text("❌ <b>Oɴʟʏ ᴏᴡɴᴇʀ ᴄᴀɴ ʀᴇɴᴀᴍᴇ ᴀᴜᴅɪᴛ ʟᴏɢ.</b>")
-    if ".." in old_name or ".." in new_name: return await message.reply_text("❌ <b>Iɴᴠᴀʟɪᴅ ᴘᴀᴛʜ.</b>")
-    
-    project_dir = get_project_dir(owner_id, proj_name)
-    old_path = os.path.join(project_dir, old_name)
-    if not os.path.exists(old_path): return await message.reply_text("❌ <b>Nᴏᴛ ғᴏᴜɴᴅ.</b>")
-    os.rename(old_path, os.path.join(project_dir, new_name))
-    log_collab_event(owner_id, proj_name, user_id, f"Renamed {old_name} to {new_name}")
-    await message.reply_text(f"✅ <b>Rᴇɴᴀᴍᴇᴅ <code>{old_name}</code> ᴛᴏ <code>{new_name}</code>.</b>")
+async def read_stdout(proc, chat_id, uid, project, rel, attempted: set) -> None:
+    key = f"{uid}:{project}:{rel}"
+    pdir = project_dir(uid, project)
+    log_path = os.path.join(pdir, "run.log")
+    failed_notified: set[str] = set()
+    written = 0
+    lf = open(log_path, "a", encoding="utf-8")        # block-buffered; flushed on a short timer below
+    loop = asyncio.get_running_loop()
+    flush_h = None
 
-@app.on_message(filters.command("mkdir"))
-async def mkdir_cmd(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/mkdir [folder_name]</code>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    os.makedirs(os.path.join(get_project_dir(owner_id, proj_name), message.command[1].lstrip("/")), exist_ok=True)
-    log_collab_event(owner_id, proj_name, user_id, f"Created directory: {message.command[1]}")
-    await message.reply_text(f"✅ <b>Sᴜᴄᴄᴇssғᴜʟʟʏ ᴄʀᴇᴀᴛᴇᴅ <code>{message.command[1]}</code></b>")
+    def _flush() -> None:
+        nonlocal flush_h
+        flush_h = None
+        with contextlib.suppress(Exception):
+            lf.flush()
 
-@app.on_message(filters.command("rmdir"))
-async def remove_dir(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    if len(message.command) < 2: return await message.reply_text("Usaɢᴇ: <code>/rmdir [folder_name]</code>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    dir_name = message.command[1]
-    if dir_name in ["venv", ".git"] or ".." in dir_name: return await message.reply_text("❌ <b>Dᴇɴɪᴇᴅ.</b>")
-    dir_path = os.path.join(get_project_dir(owner_id, proj_name), dir_name)
-    if os.path.exists(dir_path) and os.path.isdir(dir_path):
-        shutil.rmtree(dirpath)
-        log_collab_event(owner_id, proj_name, user_id, f"Deleted directory: {dir_name}")
-        await message.reply_text(f"✅ <b><code>{dir_name}</code> ᴅᴇʟᴇᴛᴇᴅ.</b>")
-    else: await message.reply_text("❌ <b>Nᴏᴛ ғᴏᴜɴᴅ.</b>")
+    try:
+        while True:
+            try:
+                raw = await proc.stdout.readline()
+            except ValueError:            # absurdly long line: skip it, keep going
+                continue
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").rstrip()
+            if not line:
+                continue
+            lf.write(line + "\n")
+            if flush_h is None:
+                flush_h = loop.call_later(0.5, _flush)
+            written += 1
+            if written % 500 == 0 and os.path.getsize(log_path) > LOG_MAX_BYTES:
+                lf.flush()
+                await asyncio.to_thread(_trim_log, log_path, LOG_KEEP)   # keep the newest lines
 
-@app.on_message(filters.command("installreqs"))
-async def install_requirements(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    req_path = os.path.join(get_project_dir(owner_id, proj_name), "requirements.txt")
-    if not os.path.exists(req_path): return await message.reply_text("❌ <b><code>requirements.txt</code> ɴᴏᴛ ғᴏᴜɴᴅ.</b>")
-    msg = await message.reply_text("⏳ <b>Iɴsᴛᴀʟʟɪɴɢ...</b>")
-    await (await asyncio.create_subprocess_shell(f"{os.path.join(get_project_dir(owner_id, proj_name), 'venv', 'bin', 'pip')} install -r {req_path}")).wait()
-    log_collab_event(owner_id, proj_name, user_id, f"Manually installed requirements.txt")
-    await msg.edit_text("✅ <b>Dᴇᴘᴇɴᴅᴇɴᴄɪᴇs ɪɴsᴛᴀʟʟᴇᴅ!</b>")
+            m = re.search(r"No module named '([^']+)'", line)
+            if not m:
+                continue
+            module = m.group(1).split(".")[0]
+            if module in attempted:
+                if module not in failed_notified:
+                    failed_notified.add(module)
+                    await say(chat_id, f"❌ <b>Auto-heal failed</b>\nCould not resolve <code>{esc(module)}</code>. "
+                                       "Please fix <code>requirements.txt</code> manually.")
+                continue
+            attempted.add(module)
+            pkg = MODULE_TO_PIP.get(module, module)
+            msg = await say(chat_id, f"🔧 <b>Auto-heal:</b> missing <code>{esc(module)}</code> — installing…")
+            rc, out = await run_cmd(venv_python(pdir), "-m", "pip", "install", pkg, cwd=pdir, timeout=600)
+            if msg:
+                with contextlib.suppress(TelegramAPIError):
+                    await edit_msg(msg, f"{'✅' if rc == 0 else '⚠️'} <code>{esc(pkg)}</code> "
+                                        f"{'installed' if rc == 0 else 'failed'}!\n🔄 <b>Auto-restarting script…</b>")
+            ACTIVE_PROCESSES.pop(key, None)
+            RUNNING_SCRIPTS.pop(key, None)
+            _signal_group(proc, signal.SIGTERM)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 5)
+            spawn(start_process(chat_id, uid, project, rel, attempted))
+            return
+    finally:
+        if flush_h is not None:
+            flush_h.cancel()
+        lf.close()
 
-@app.on_message(filters.command("myfiles"))
-async def myfiles_cmd(client: Client, message: Message):
-    active_proj_str = db.get_active_project(message.from_user.id)
-    if not active_proj_str: return await render_projects(client, message, message.from_user.id, is_cb=False)
-    
-    bot_msg = await message.reply_text("⏳ <b>Lᴏᴀᴅɪɴɢ Exᴘʟᴏʀᴇʀ...</b>")
-    class MockCallback:
-        def __init__(self, msg, usr):
-            self.message = msg
-            self.data = "fm_."
-            self.from_user = usr
-        async def answer(self, *args, **kwargs): pass
-    await handle_callbacks(client, MockCallback(bot_msg, message.from_user))
+    code_ = await proc.wait()
+    if SHUTTING_DOWN:
+        return                              # keep state file so scripts resume on next boot
+    if ACTIVE_PROCESSES.get(key) is proc:
+        ACTIVE_PROCESSES.pop(key, None)
+        RUNNING_SCRIPTS.pop(key, None)
+        save_running_state()
+        r = (Rich().h(3, "⚠️ Script terminated").p(code(f"{project}/{rel}"))
+             .footer(f"Exit code {code_}"))
+        with contextlib.suppress(TelegramAPIError):
+            await ui.send(bot, chat_id, r, kb([
+                btn("▶️ Restart", Mf(a="run", p=R(project), f=R(rel)).pack(), SUCCESS),
+                btn("📜 Logs", Log(a="r", f="run.log").pack(), PRIMARY),
+            ]))
 
-@app.on_message(filters.command("tree"))
-async def tree_cmd(client: Client, message: Message):
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Nᴏ ᴀᴄᴛɪᴠᴇ ᴘʀᴏᴊᴇᴄᴛ.</b>")
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    tree = await asyncio.to_thread(generate_tree, get_project_dir(owner_id, proj_name))
-    header_text = f"🌳 <b>{proj_name}</b>\n"
-    tree_body = safe_html_log(tree or "(Empty)")
-    final_text = f"{header_text}<pre><code class='language-text'>{tree_body}</code></pre>"
-    await message.reply_text(final_text)
 
-# ==========================================
-# 9. COLLAB-AWARE FILE UPLOADS
-# ==========================================
-@app.on_message(filters.document & filters.private)
-async def handle_file_upload(client: Client, message: Message):
-    MAX_FILE_SIZE = 500 * 1024 * 1024 
-    if message.document.file_size > MAX_FILE_SIZE: return await message.reply_text("❌ <b>Upload Denied:</b> File exceeds the 500 MB limit.")
+def _headroom() -> tuple[float, float]:
+    return psutil.cpu_percent(0.5), psutil.virtual_memory().available / MB
 
-    user_id = message.from_user.id
-    active_proj_str = db.get_active_project(user_id)
-    if not active_proj_str: return await message.reply_text("❌ <b>Sᴇʟᴇᴄᴛ ᴀ ᴘʀᴏᴊᴇᴄᴛ ᴏʀ ᴡᴏʀᴋsᴘᴀᴄᴇ ғɪʀsᴛ!</b>")
-    
-    owner_id, proj_name = resolve_project_owner(user_id, active_proj_str)
-    cwd = USER_CWD.get(user_id, ".") 
-    target_dir = os.path.join(get_project_dir(owner_id, proj_name), cwd)
-    os.makedirs(target_dir, exist_ok=True)
-    
-    path = os.path.join(target_dir, message.document.file_name)
-    msg = await message.reply_text("📥 <b>Dᴏᴡɴʟᴏᴀᴅɪɴɢ...</b>")
-    await message.download(path)
-    if path.endswith(".zip"):
-        def _extract():
-            with zipfile.ZipFile(path, 'r') as z: z.extractall(os.path.dirname(path))
-            os.remove(path)
-        await asyncio.to_thread(_extract)
-        
-    log_collab_event(owner_id, proj_name, user_id, f"Uploaded file: {message.document.file_name} to {cwd}")
-    
-    if cwd == ".": await msg.edit_text(f"✅ <b>Sᴀᴠᴇᴅ ᴛᴏ ᴡᴏʀᴋsᴘᴀᴄᴇ ʀᴏᴏᴛ:</b> <code>{proj_name}</code>")
-    else: await msg.edit_text(f"✅ <b>Sᴀᴠᴇᴅ ᴛᴏ ғᴏʟᴅᴇʀ:</b> <code>{proj_name}/{cwd}</code>")
 
-# ==========================================
-# 10. STARTUP
-# ==========================================
-async def main_startup():
-    await restore_system(app)
-    await app.set_bot_commands([
-        BotCommand("start", "Bʏᴛᴇ Hᴏsᴛ Mᴀɪɴ"), 
-        BotCommand("myfiles", "Exᴘʟᴏʀᴇʀ/Eᴅɪᴛᴏʀ"),
-        BotCommand("myprojects", "Wᴏʀᴋsᴘᴀᴄᴇs"),
-        BotCommand("newproject", "Cʀᴇᴀᴛᴇ Pʀᴏᴊᴇᴄᴛ"), 
-        BotCommand("addcollab", "Aᴅᴅ Pᴀʀᴛɴᴇʀ"), 
-        BotCommand("collabs", "Cᴏʟʟᴀʙ Iɴғᴏ"),
-        BotCommand("run", "Rᴜɴ Sᴄʀɪᴘᴛ"), 
-        BotCommand("restart", "Rᴇsᴛᴀʀᴛ Fɪʟᴇ"),
-        BotCommand("stop", "Sᴛᴏᴘ Sᴄʀɪᴘᴛ"),
-        BotCommand("logs", "Vɪᴇᴡ Tᴇʀᴍɪɴᴀʟ Lᴏɢs"),
-        BotCommand("backup_proj", "Bᴀᴄᴋᴜᴘ/Dᴏᴡɴʟᴏᴀᴅ"),
-        BotCommand("deletefile", "Dᴇʟᴇᴛᴇ Fɪʟᴇ"),
-    ])
-    print("✅ Byte Host Cloud OS Active! HTML UI & Animations Running.")
-    asyncio.create_task(auto_backup_loop(app))
-    await resume_active_processes(app)
+async def _wait_for_headroom(timeout: float = 60) -> None:
+    """Hold the next launch until CPU/RAM calm down (capped, so a busy box can't stall the boot forever)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not SHUTTING_DOWN:
+        cpu, free_mb = await asyncio.to_thread(_headroom)
+        if cpu < RESUME_MAX_CPU and free_mb > RESUME_MIN_FREE_MB:
+            return
+        await asyncio.sleep(2)
+
+
+async def resume_active_processes() -> None:
+    saved = load_running_state()
+    if not saved:
+        return
+    PENDING_RESUME.update(saved)            # keeps them in the state file until each one has had its turn
+    log.info("Found %d previously active scripts. Resuming one by one…", len(saved))
+    by_user: dict[int, list[str]] = {}
+    for key, script in saved.items():
+        with contextlib.suppress(ValueError):
+            by_user.setdefault(int(key.split(":", 1)[0]), []).append(script)
+    for uid, scripts in by_user.items():    # one message per user, not one per script
+        await say(uid, "🔄 <b>System rebooted:</b> resuming your scripts one by one…\n"
+                       + "\n".join(f"• <code>{esc(sc)}</code>" for sc in scripts))
+    for key, script in saved.items():
+        if SHUTTING_DOWN:
+            break
+        try:
+            if key not in PENDING_RESUME:   # the user stopped it while it was waiting
+                continue
+            uid_s, proj, rel = key.split(":", 2)
+            uid = int(uid_s)
+            if not os.path.isdir(project_dir(uid, proj)):
+                continue
+            await _wait_for_headroom()
+            if key not in PENDING_RESUME or SHUTTING_DOWN:
+                continue
+            await start_process(uid, uid, proj, rel, quiet=True)
+            await asyncio.sleep(RESUME_GAP_S)
+        except Exception as exc:
+            log.warning("Failed to resume %s: %s", script, exc)
+        finally:
+            if not SHUTTING_DOWN:
+                PENDING_RESUME.pop(key, None)
+
+
+# ============================================================================ #
+# CLOUD BACKUP / RESTORE
+# ============================================================================ #
+def _build_backup_zip(path: str) -> None:
+    snap = "runner_panel.snapshot"
+    backup_to(snap)
+    try:
+        extras = [(snap, os.path.basename(DB_FILE)), (STATE_FILE, STATE_FILE)]
+        extras += [(f, f) for f in os.listdir(".") if f.endswith((".session", ".session-journal"))]
+        zip_dir(BASE_DIR, path, extras, prefix_root=True, lean=True)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(snap)
+
+
+def _split_file(path: str, part_size: int) -> list[str]:
+    parts = []
+    with open(path, "rb") as src:
+        i = 1
+        while True:
+            chunk = src.read(part_size)
+            if not chunk:
+                break
+            p = f"{path}.part{i:03d}"
+            with open(p, "wb") as out:
+                out.write(chunk)
+            parts.append(p)
+            i += 1
+    return parts
+
+
+def _parse_manifest(text: str | None) -> dict | None:
+    if not text or not text.startswith(BACKUP_MAGIC):
+        return None
+    try:
+        return json.loads(text[len(BACKUP_MAGIC):].strip())
+    except ValueError:
+        return None
+
+
+async def _send_part(path: str, caption: str):
+    for attempt in range(3):
+        try:
+            return await bot.send_document(BACKUP_CHANNEL_ID, FSInputFile(path, filename=os.path.basename(path)),
+                                           caption=caption, request_timeout=900)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+    raise RuntimeError(f"could not upload {os.path.basename(path)} (flood limit)")
+
+
+async def perform_backup(status: Message | None = None) -> None:
+    if not BACKUP_CHANNEL_ID:
+        if status:
+            with contextlib.suppress(TelegramAPIError):
+                await ui.edit(bot, status, Rich().h(3, "☁️ Cloud backup is off")
+                              .p("Set the ", code("BACKUP_CHANNEL_ID"), " environment variable and restart the bot."))
+        return
+    zip_path = "system_backup.zip"
+    parts: list[str] = []
+    try:
+        await asyncio.to_thread(_build_backup_zip, zip_path)
+        size = os.path.getsize(zip_path)
+        old_ids: list[int] = []
+        with contextlib.suppress(TelegramAPIError):
+            chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+            pm = chat.pinned_message
+            if pm:
+                old_ids.append(pm.message_id)
+                man = _parse_manifest(pm.text)
+                if man:
+                    old_ids += [int(i) for i in man.get("msg_ids", [])]
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        new_ids: list[int] = []
+        if size <= BACKUP_PART:
+            sent = await _send_part(zip_path, f"☁️ <b>Auto-Backup</b>\n📅 Last save: <code>{stamp}</code>")
+            new_ids.append(sent.message_id)
+            pin_id = sent.message_id
+        else:
+            # Telegram bots can only DOWNLOAD 20 MB files, so a big backup is cut into <20 MB parts
+            # and a small pinned manifest remembers where every part is.
+            parts = await asyncio.to_thread(_split_file, zip_path, BACKUP_PART)
+            entries = []
+            for n, p in enumerate(parts, 1):
+                if status:
+                    with contextlib.suppress(TelegramAPIError):
+                        await ui.edit(bot, status, Rich().h(3, "☁️ Uploading backup").p(f"Part {n}/{len(parts)}…"))
+                sent = await _send_part(p, f"☁️ <b>Backup part {n}/{len(parts)}</b>\n📅 <code>{stamp}</code>")
+                new_ids.append(sent.message_id)
+                entries.append({"file_id": sent.document.file_id, "size": os.path.getsize(p)})
+            manifest = {"total": size, "date": stamp, "parts": entries, "msg_ids": list(new_ids)}
+            man_msg = await bot.send_message(
+                BACKUP_CHANNEL_ID, f"{BACKUP_MAGIC}\n{json.dumps(manifest)}", parse_mode=None)
+            new_ids.append(man_msg.message_id)
+            pin_id = man_msg.message_id
+        await bot.pin_chat_message(BACKUP_CHANNEL_ID, pin_id, disable_notification=True)
+        for oid in old_ids:                              # delete the old backup only AFTER the new one is safe
+            if oid not in new_ids:
+                with contextlib.suppress(TelegramAPIError):
+                    await bot.delete_message(BACKUP_CHANNEL_ID, oid)
+        if status:
+            extra = f" · {len(parts)} parts" if parts else ""
+            await ui.edit(bot, status, Rich().h(3, "✅ Backup saved").p(f"Pinned in the cloud channel · {format_size(size)}{extra}"))
+    except Exception as exc:
+        log.exception("backup failed")
+        if status:
+            with contextlib.suppress(TelegramAPIError):
+                await ui.edit(bot, status, Rich().h(3, "❌ Backup failed").pre(str(exc)))
+    finally:
+        for p in [zip_path, *parts]:
+            with contextlib.suppress(OSError):
+                os.remove(p)
+
+
+async def auto_backup_loop() -> None:
+    while True:
+        await asyncio.sleep(BACKUP_INTERVAL_H * 3600)
+        try:
+            await perform_backup()
+        except Exception:
+            log.exception("auto-backup crashed")
+
+
+async def _download_backup(tmp: str, msg: Message | None) -> bool:
+    """Fetch the pinned backup into `tmp`. Returns False when there is nothing to restore."""
+    chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+    pm = chat.pinned_message
+    man = _parse_manifest(pm.text) if pm else None
+    if man:                                                   # multi-part backup: download and glue the parts
+        parts = man.get("parts", [])
+        with open(tmp, "wb") as out:
+            for n, part in enumerate(parts, 1):
+                if msg:
+                    await edit_msg(msg, f"📥 <b>Downloading backup…</b> part {n}/{len(parts)}")
+                piece = f"{tmp}.part"
+                await bot.download(part["file_id"], destination=piece)
+                with open(piece, "rb") as f:
+                    shutil.copyfileobj(f, out)
+                os.remove(piece)
+        if os.path.getsize(tmp) != man.get("total", os.path.getsize(tmp)):
+            raise RuntimeError("downloaded backup is incomplete (size mismatch).")
+        return True
+    doc = pm.document if pm else None
+    if not doc or doc.file_name != "system_backup.zip":
+        if msg:
+            await edit_msg(msg, "ℹ️ No backup pinned in the channel. Starting fresh.")
+        return False
+    if doc.file_size and doc.file_size > MAX_DOWNLOAD:
+        raise RuntimeError(
+            f"this older backup is {format_size(doc.file_size)} - over the {format_size(MAX_DOWNLOAD)} Bot API download limit.\n"
+            f"Download it from the channel yourself, copy it to the VPS as {MANUAL_RESTORE} next to this script "
+            "and restart the bot. The next backup will be saved in small parts automatically.")
+    if msg:
+        await edit_msg(msg, "📥 <b>Backup found! Restoring files, sessions and database…</b>")
+    await bot.download(doc, destination=tmp)
+    return True
+
+
+async def restore_system() -> None:
+    fresh = not os.path.isdir(BASE_DIR) or not os.listdir(BASE_DIR)
+    manual = os.path.isfile(MANUAL_RESTORE)
+    if RESTORE_MODE == "never" or (RESTORE_MODE == "auto" and not fresh and not manual):
+        return
+    if not manual and not BACKUP_CHANNEL_ID:
+        return                                                # nothing to restore from
+    admin = min(ADMIN_IDS) if ADMIN_IDS else None
+    msg = await say(admin, "☁️ <b>Checking pinned backup…</b>") if admin else None
+    tmp = "restore_tmp.zip"
+    try:
+        if manual:                                            # a zip placed on the VPS by hand wins over Telegram
+            tmp = MANUAL_RESTORE
+            if msg:
+                await edit_msg(msg, "📥 <b>Manual backup found! Restoring files, sessions and database…</b>")
+        elif not await _download_backup(tmp, msg):
+            return
+        for ext in ("-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                os.remove(DB_FILE + ext)
+        await asyncio.to_thread(safe_extract, tmp, ".")
+        os.remove(tmp)
+        await asyncio.to_thread(setup_db)
+        if msg:
+            await edit_msg(msg, "✅ <b>Restore complete!</b> Projects, sessions and DB recovered.")
+    except Exception as exc:
+        log.exception("restore failed")
+        with contextlib.suppress(OSError):
+            if tmp != MANUAL_RESTORE:
+                os.remove(tmp)
+        if msg:
+            with contextlib.suppress(TelegramAPIError):
+                await edit_msg(msg, f"⚠️ <b>Restore failed:</b>\n<pre>{esc(exc)}</pre>")
+
+
+# ============================================================================ #
+# VIEWS  (each returns (Rich, keyboard))
+# ============================================================================ #
+async def view_main(uid):
+    active = await aget_active_project(uid)
+    running = get_running_scripts(uid)
+    r = (Rich().h(1, "☁️ Cloud Code Runner")
+         .p("Deploy, run and watch your scripts straight from Telegram.")
+         .table(["Overview", "Status"], [
+             ["📁 Active project", code(active) if active else "none selected"],
+             ["▶️ Running", f"{len(running)} script(s)"],
+         ]))
+    if running:
+        r.h(4, "Running now").ul([code(s) for s in running])
+    r.footer("Pick an action below")
+    return r, kb(
+        [btn("📁 My Projects", Menu(a="projects").pack(), PRIMARY), btn("➕ New Project", Menu(a="new").pack(), SUCCESS)],
+        [btn("📂 Manage Files (Run/Del)", Fx(a="d", r=".").pack(), PRIMARY)],
+        [btn("🛑 Stop Process", Menu(a="stop").pack(), DANGER if running else None),
+         btn("📜 View Logs", Menu(a="logs").pack())],
+        [btn("📊 System Vitals", Dash(v="sys").pack()), btn("🆘 Help & Guide", Menu(a="help").pack())],
+        [btn("👑 Owner Panel", Own(a="l").pack(), PRIMARY)] if uid in ADMIN_IDS else [],
+    )
+
+
+async def view_projects(uid, pg=0):
+    names = await asyncio.to_thread(project_names, uid)
+    if not names:
+        return (Rich().h(3, "❌ No projects yet").p("Create one with ", code("/newproject name"), " or ", code("/clone url"), "."),
+                kb([btn("➕ New Project", Menu(a="new").pack(), SUCCESS)], [btn("🔙 Back to Menu", Menu(a="main").pack())]))
+    active = await aget_active_project(uid)
+    running = get_running_scripts(uid)
+    chunk, pg, pages = paginate(names, pg)
+    rows, row = [], []
+    for n in chunk:
+        live = any(s.startswith(f"{n}/") for s in running)
+        row.append(btn(f"{n}{' (running)' if live else ''}", Proj(n=R(n)).pack(),
+                       SUCCESS if live else (PRIMARY if n == active else None), raw=True))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append(nav_row(pg, pages, lambda p: Menu(a="projects", pg=p).pack()))
+    rows.append([btn("🔙 Back to Menu", Menu(a="main").pack())])
+    table = [[code(n), "🟢 running" if any(s.startswith(f"{n}/") for s in running) else "⚪ idle",
+              "⭐ active" if n == active else ""] for n in chunk]
+    r = (Rich().h(2, "🗂 Your Projects").table(["Project", "State", ""], table)
+         .footer(f"Active: {active or 'none'} · tap a project to switch"))
+    return r, kb(*rows)
+
+
+async def view_myfiles(uid):
+    names = await asyncio.to_thread(project_names, uid)
+    if not names:
+        return Rich().h(3, "❌ No folders or files yet"), kb([btn("🔙 Back to Menu", Menu(a="main").pack())])
+
+    def count():
+        return sum(1 for n in names for fn, d in list_dir(project_dir(uid, n)) if not d)
+    total = await asyncio.to_thread(count)
+    rows, row = [], []
+    live_projects = {k.split(":", 2)[1] for k in running_keys(uid)}
+    for n in names[:60]:
+        row.append(btn(n, Mf(a="fld", p=R(n)).pack(), SUCCESS if n in live_projects else PRIMARY, raw=True))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("🔄 Refresh", Mf(a="main").pack())])
+    r = (Rich().h(1, "📂 My File Manager")
+         .table(["Stat", "Value"], [["👤 User", code(uid)], ["📁 Folders", len(names)], ["📄 Files", total]])
+         .footer("Select a folder below"))
+    return r, kb(*rows)
+
+
+MSEL: dict[tuple[int, str], set[str]] = {}      # (user id, folder) -> selected file names
+MF_PAGE = 10
+
+
+async def view_mf_folder(uid, folder, pg=0):
+    path = project_dir(uid, folder)
+    if not os.path.isdir(path):
+        return None
+    files = [n for n, d in await asyncio.to_thread(list_dir, path) if not d]
+    sel = MSEL.setdefault((uid, folder), set())
+    sel &= set(files)                                   # forget files that no longer exist
+    chunk, pg, pages = paginate(files, pg, MF_PAGE)
+
+    def size(f):
+        with contextlib.suppress(OSError):
+            return format_size(os.path.getsize(os.path.join(path, f)))
+        return "?"
+    P = R(folder)
+    r = Rich().h(2, "📂 Folder · ", code(folder))
+    rows = []
+    if chunk:
+        r.quote("Select files to delete · 🟢 = running (locked)")
+        r.checklist([
+            (Raw(f"{file_icon(f)} {code(f)} · {size(f)}" + (" · 🟢 running" if is_running(f"{uid}:{folder}:{f}") else "")), f in sel)
+            for f in chunk])
+        for f in chunk:
+            row = []
+            if not is_running(f"{uid}:{folder}:{f}"):
+                row.append(btn(f"{_mark(f in sel)} {f}", Mf(a="tg", p=P, f=R(f), pg=pg).pack(),
+                               DANGER if f in sel else None, raw=True))
+            row.append(btn("Open", Mf(a="fil", p=P, f=R(f)).pack(),
+                           SUCCESS if is_running(f"{uid}:{folder}:{f}") else PRIMARY))
+            rows.append(row)
+        rows.append(nav_row(pg, pages, lambda p: Mf(a="fld", p=P, pg=p).pack()))
+        rows.append([btn("Select all idle", Mf(a="sa", p=P, pg=pg).pack(), PRIMARY),
+                     btn("Clear selection", Mf(a="sc", p=P, pg=pg).pack())])
+        if sel:
+            rows.append([btn(f"Delete selected ({len(sel)})", Mf(a="sd", p=P, pg=pg).pack(), DANGER)])
+        r.xquote("How it works: tap a file's button to select it, tap it again to toggle it back. ",
+                 "Open shows the file actions. Nothing is deleted until you confirm.")
+    else:
+        r.quote("Empty folder")
+    rows.append([btn("⬅️ Back", Mf(a="main").pack())])
+    r.footer(f"{len(sel)} selected · page {pg + 1}/{pages}")
+    return r, kb(*rows)
+
+
+def view_mf_confirm(uid: int, folder: str, sel: set[str], pg: int):
+    names = sorted(sel, key=str.lower)
+    shown = [(Raw(f"{file_icon(f)} {code(f)}"), True) for f in names[:30]]
+    r = (Rich().h(2, "⚠️ Confirm deletion").p("These files will be permanently deleted.")
+         .quote(f"📁 {folder} · 📄 {len(names)} file(s)").checklist(shown)
+         .xquote("Safety rules: running scripts are skipped and nothing else in the project is touched."))
+    r.footer(f"… and {len(names) - 30} more" if len(names) > 30 else "This cannot be undone")
+    P = R(folder)
+    return r, kb([btn("Yes, delete", Mf(a="sy", p=P, pg=pg).pack(), DANGER)],
+                 [btn("Cancel", Mf(a="fld", p=P, pg=pg).pack())])
+
+
+LANG = {"py": "python", "json": "json", "yml": "yaml", "yaml": "yaml", "js": "javascript", "sh": "bash",
+        "md": "markdown", "log": "log", "toml": "toml", "html": "html", "css": "css", "sql": "sql", "txt": "text"}
+
+
+def read_text_page(path: str, pg: int, size: int = 3000):
+    if os.path.getsize(path) > 2 * MB:
+        return None, "File is larger than 2 MB. Use Download."
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"\x00" in data[:4096]:
+        return None, "Binary file. Use Download."
+    text = data.decode("utf-8", "replace")
+    pages = max(1, -(-len(text) // size))
+    pg = max(0, min(pg, pages - 1))
+    return (text[pg * size:(pg + 1) * size], pg, pages), None
+
+
+async def view_file_panel(uid, proj, rel, mode="x"):
+    path = safe_join(project_dir(uid, proj), rel)
+    if not path or not os.path.isfile(path):
+        return None
+    running = is_running(f"{uid}:{proj}:{rel}")
+    st = os.stat(path)
+    r = (Rich().h(2, "File")
+         .table(["Field", "Value"], [
+             ["Project", code(proj)], ["Path", code(rel)], ["Size", format_size(st.st_size)],
+             ["Modified", time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))],
+             ["Status", "Running" if running else "Idle"]])
+         .footer("Choose an action below"))
+    P, F_ = R(proj), R(rel)
+
+    def A(a, **kw):
+        return Fa(a=a, p=P, r=F_, m=mode, **kw).pack()
+    rows = [[btn("View", A("v"), PRIMARY), btn("Download", A("dl"))],
+            [btn("Rename", A("ren"))]]
+    if rel.endswith(".py"):
+        rows.append([btn("Stop", A("stp"), DANGER) if running else btn("Run", A("run"), SUCCESS),
+                     btn("Logs", A("lg"), SUCCESS if running else None)])
+    rows.append([btn("Delete", A("del"), DANGER)])
+    back = Fx(a="d", r=R(os.path.dirname(rel) or ".")).pack() if mode == "x" else Mf(a="fld", p=P).pack()
+    rows.append([btn("Back", back)])
+    return r, kb(*rows)
+
+
+async def view_mf_file(uid, folder, file):
+    return await view_file_panel(uid, folder, file, "m")
+
+
+def view_confirm(what: str, ok_cb: str, cancel_cb: str, icon="📄"):
+    r = (Rich().h(2, "⚠️ Confirm deletion").p("This cannot be undone.")
+         .quote(f"{icon} {what}"))
+    return r, kb([btn("✅ Yes, delete", ok_cb, DANGER)], [btn("❌ Cancel", cancel_cb)])
+
+
+async def view_explorer(uid, rel=".", pg=0):
+    active = await aget_active_project(uid)
+    if not active:
+        return None
+    pdir = project_dir(uid, active)
+    target = safe_join(pdir, rel)
+    if not target or not os.path.isdir(target):
+        return None
+    entries = await asyncio.to_thread(list_dir, target)
+    chunk, pg, pages = paginate(entries, pg)
+    running = get_running_scripts(uid)
+    rows = []
+    for name, is_dir in chunk:
+        item = name if rel == "." else f"{rel}/{name}"
+        full = f"{active}/{item}"
+        live = any(s.startswith(full + "/") for s in running) if is_dir else full in running
+        label = name + ("/" if is_dir else "") + (" (running)" if live else "")
+        rows.append([btn(label, Fx(a="d" if is_dir else "f", r=R(item)).pack(), SUCCESS if live else None, raw=True)])
+    rows.append(nav_row(pg, pages, lambda p: Fx(a="d", r=R(rel), pg=p).pack()))
+    if rel != ".":
+        parent = os.path.dirname(rel) or "."
+        rows.append([btn("🔙 Back", Fx(a="d", r=R(parent)).pack()),
+                     btn("🗑 Delete Folder", Fx(a="cd", r=R(rel)).pack(), DANGER)])
+    rows.append([btn("🏠 Main Menu", Menu(a="main").pack())])
+    r = (Rich().h(2, "📂 Explorer").p(code(f"{active}/{'' if rel == '.' else rel}"))
+         .footer(f"{len(entries)} item(s) · 🟢 = running"))
+    return r, kb(*rows)
+
+
+async def view_file_actions(uid, rel):
+    active = await aget_active_project(uid)
+    return await view_file_panel(uid, active, rel, "x") if active else None
+
+
+async def view_logs(uid, filename="run.log"):
+    active = await aget_active_project(uid)
+    if not active:
+        return "noproj"
+    path = safe_join(project_dir(uid, active), filename)
+    if not path or not os.path.isfile(path):
+        return "nolog"
+    text = await asyncio.to_thread(tail_text, path)
+    size = os.path.getsize(path)
+    r = (Rich().h(3, "📜 Logs · ", code(f"{active}/{filename}"))
+         .pre(text or "(empty)", lang="log")
+         .footer(f"{format_size(size)} · {time.strftime('%H:%M:%S')}"))
+    return r, kb([btn("🔄 Refresh Logs", Log(a="r", f=R(filename)).pack(), PRIMARY),
+                  btn("📥 Download", Log(a="dl", f=R(filename)).pack())],
+                 [btn("🔙 Menu", Menu(a="main").pack())])
+
+
+def view_help():
+    cmds = [
+        ("/newproject [name]", "Create a project folder"), ("/deleteproject [name]", "Wipe a project"),
+        ("/run [file.py]", "Execute a file (default main.py)"), ("/stop [file.py]", "Stop a script"),
+        ("/input [text]", "Send OTP/password to the console"), ("/logs [file.log]", "View logs"),
+        ("/tree", "Project structure"), ("/myfiles", "Graphical file manager"),
+        ("/rename [old] [new]", "Rename file/folder"), ("/rmdir [folder]", "Delete subfolder"),
+        ("/installreqs", "Install requirements.txt"), ("/clone [url]", "Clone a GitHub repo"),
+        ("/export", "Download project as ZIP"), ("/backup", "Manual cloud save (admin)"),
+        ("/cleanup", "Clean all bot & other logs (admin)"), ("/inactive", "Delete inactive files & projects (admin)"),
+    ]
+    r = (Rich().h(2, "🆘 Help & Guide").table(["Command", "What it does"], cmds)
+         .quote("Send a .zip or any file to upload it into your active project.")
+         .footer("Tip: auto-heal installs missing modules and restarts your script"))
+    return r, kb([btn("🔙 Back to Menu", Menu(a="main").pack())])
+
+
+def view_new():
+    r = (Rich().h(2, "➕ Create a new project")
+         .p("Send the command: ", code("/newproject ProjectName"))
+         .h(4, "🔗 Or clone from GitHub").p(code("/clone https://github.com/user/repo")))
+    return r, kb([btn("🔙 Back to Menu", Menu(a="main").pack())])
+
+
+def view_stop_select(uid):
+    rows = []
+    for k in running_keys(uid):
+        _, proj, rel = k.split(":", 2)
+        rows.append([btn(f"🛑 Stop {RUNNING_SCRIPTS.get(k, rel)}", Kill(p=R(proj), r=R(rel)).pack(), DANGER)])
+    rows.append([btn("🔙 Back to Menu", Menu(a="main").pack())])
+    return Rich().h(3, "🛑 Select a process to stop"), kb(*rows)
+
+
+# ---- dashboard (admin) ----
+def _proc_mem(pid: int) -> float:
+    try:
+        p = psutil.Process(pid)
+        return sum(c.memory_info().rss for c in [p] + p.children(recursive=True)) / MB
+    except psutil.Error:
+        return 0.0
+
+
+def _collect_vitals(pids: list[int]) -> dict:
+    """Every blocking psutil call for the dashboard. Run via asyncio.to_thread, never on the event loop."""
+    return {
+        "cpu": psutil.cpu_percent(0.3),
+        "ram": psutil.virtual_memory(),
+        "disk": psutil.disk_usage("/"),
+        "panel_mb": psutil.Process().memory_info().rss / MB,   # the bot alone (scripts are its children)
+        "mem": {pid: _proc_mem(pid) for pid in pids},
+        "top": _top_procs(5),
+    }
+
+
+def _scan_users(users):
+    out = []
+    for uid in users:
+        ud = user_dir(uid)
+        if not os.path.isdir(ud):
+            continue
+        projects = [(n, [f for f, d in list_dir(os.path.join(ud, n)) if not d]) for n in project_names(uid)]
+        if projects:
+            out.append((uid, projects))
+    return out
+
+
+def _top_procs(n: int = 5):
+    rows = []
+    for p in psutil.process_iter(["pid", "name", "memory_info", "cmdline"]):
+        try:
+            mi = p.info["memory_info"]
+            if mi:
+                cmd = " ".join(p.info["cmdline"] or [])[:46] or p.info["name"] or "?"
+                rows.append((mi.rss, p.info["pid"], cmd))
+        except (psutil.Error, TypeError):
+            continue
+    rows.sort(reverse=True)
+    return rows[:n]
+
+
+async def memory_guard_loop() -> None:
+    """Optional: stop (and tell the owner) any script whose RSS passes MAX_SCRIPT_MB."""
+    while MAX_SCRIPT_MB > 0:
+        await asyncio.sleep(30)
+        for k in [k for k in list(ACTIVE_PROCESSES) if is_running(k)]:
+            mem = await asyncio.to_thread(_proc_mem, ACTIVE_PROCESSES[k].pid)
+            if mem > MAX_SCRIPT_MB:
+                uid_s = k.split(":", 1)[0]
+                name = await stop_process(k)
+                log.warning("memory guard stopped %s (%.0f MB)", name, mem)
+                with contextlib.suppress(Exception):
+                    await ui.send(bot, int(uid_s), Rich().h(3, "🧠 Stopped by memory guard")
+                                  .p(code(name), f" used {mem:.0f} MB (limit {MAX_SCRIPT_MB} MB)")
+                                  .footer("Raise MAX_SCRIPT_MB or fix the leak, then start it again"))
+
+
+async def user_label(uid):
+    name = await acache_get(f"name:{uid}")
+    if not name:
+        try:
+            chat = await bot.get_chat(uid)
+            name = chat.first_name or chat.title or f"User {uid}"
+        except TelegramAPIError:
+            name = f"User {uid}"
+        await acache_set(f"name:{uid}", name)
+    return mention(uid, name)
+
+
+_DEPLOY_CACHE: list = [0.0, 0]
+
+
+async def view_dashboard(kind="sys"):
+    users = await aget_all_users()
+    r = Rich().h(1, "🌐 Cloud Operating System").p("aiogram ", aiogram.__version__, " · rich messages")
+    if kind == "files":
+        tree = await asyncio.to_thread(_scan_users, users)
+        r.h(2, "📂 User File Architecture")
+        if not tree:
+            r.quote("No active users or projects found")
+        size = 0
+        for uid, projects in tree:
+            lines = []
+            for pi, (proj, files) in enumerate(projects):
+                last_p = pi == len(projects) - 1
+                lines.append(f"{'└──' if last_p else '├──'} 📂 {proj}/")
+                for fi, f in enumerate(files):
+                    last_f = fi == len(files) - 1
+                    pad = "    " if last_p else "│   "
+                    state = "[Running]" if is_running(f"{uid}:{proj}:{f}") else "[Idle]"
+                    lines.append(f"{pad}{'└──' if last_f else '├──'} 📄 {f} ..... {state}")
+            block = "\n".join(lines)
+            size += len(block)
+            if size > 24000:
+                r.quote("… output truncated")
+                break
+            r.h(4, await user_label(uid)).pre(block)
+    else:
+        if time.time() - _DEPLOY_CACHE[0] > 30:
+            _DEPLOY_CACHE[:] = [time.time(), sum(len(f) for _, ps in await asyncio.to_thread(_scan_users, users) for _, f in ps)]
+        total = _DEPLOY_CACHE[1]
+        live_all = [(k, p) for k, p in list(ACTIVE_PROCESSES.items()) if is_running(k)]   # snapshot
+        active = len(live_all)
+        vit = await asyncio.to_thread(_collect_vitals, [p.pid for _, p in live_all])
+        cpu, ram, disk, mem = vit["cpu"], vit["ram"], vit["disk"], vit["mem"]
+        r.h(2, "📊 System Vitals").table(["Metric", "Usage", "Load"], [
+            ["⚡ CPU", f"{cpu:.1f}%", bar(cpu)],
+            ["📟 RAM", f"{ram.percent:.1f}% ({format_size(ram.used)} / {format_size(ram.total)})", bar(ram.percent)],
+            ["💾 Disk", f"{disk.percent:.1f}% ({format_size(disk.used)} / {format_size(disk.total)})", bar(disk.percent)],
+        ])
+        scripts_mb = sum(mem.values())
+        panel_mb = vit["panel_mb"]
+        used_mb = (ram.total - ram.available) / MB
+        top = vit["top"]
+        r.h(2, "🧠 Memory breakdown").table(["Who", "RAM"], [
+            ["🤖 Panel (this bot)", f"{panel_mb:.0f} MB"],
+            ["▶️ Your scripts", f"{scripts_mb:.0f} MB"],
+            ["🖥 Everything else", f"{max(0.0, used_mb - panel_mb - scripts_mb):.0f} MB"],
+        ])
+        r.xquote("Top processes: " + " · ".join(f"{cmd} ({rss / MB:.0f} MB)" for rss, _, cmd in top))
+        r.h(2, "⚙️ Runtime").table(["Item", "Value"], [
+            ["⏱️ Uptime", format_uptime(time.time() - BOT_START_TIME)],
+            ["🐍 Python", platform.python_version()],
+            ["📦 Deployments", f"{total} total / {active} active"],
+            ["✨ Status", "🟢 Operational"],
+        ])
+        live = live_all[:10]
+        if live:
+            r.h(3, "▶️ Running scripts").table(["Owner", "Script", "PID", "RAM"], [
+                [k.split(":", 1)[0], RUNNING_SCRIPTS.get(k, k), p.pid, f"{mem.get(p.pid, 0.0):.0f} MB"] for k, p in live])
+    r.footer(f"Last updated {time.strftime('%Y-%m-%d | %H:%M:%S')}")
+    return r, kb(
+        [btn("⚙️ System", Dash(v="sys").pack(), PRIMARY if kind == "sys" else None),
+         btn("📂 File Manager", Dash(v="files").pack(), PRIMARY if kind == "files" else None)],
+        [btn("🔄 Refresh Panel", Dash(v=kind, ref=True).pack(), SUCCESS)],
+        [btn("🔙 Main Menu", Menu(a="main").pack())],
+    )
+
+
+# ============================================================================ #
+# MIDDLEWARE + ERROR HANDLING
+# ============================================================================ #
+_seen: dict[int, float] = {}
+
+
+@dp.message.outer_middleware()
+@dp.callback_query.outer_middleware()
+async def gate(handler, event, data):
+    user = getattr(event, "from_user", None)
+    if user:
+        if ALLOWED_USERS and user.id not in ALLOWED_USERS and user.id not in ADMIN_IDS:
+            if isinstance(event, CallbackQuery):
+                await answer(event, "🔒 This bot is private.", True)
+            elif isinstance(event, Message):
+                await reply(event, "🔒 This bot is private.")
+            return None
+        now = time.monotonic()
+        if now - _seen.get(user.id, 0) > 3600:
+            _seen[user.id] = now
+            spawn(atouch_user(user.id))
+    return await handler(event, data)
+
+
+@dp.error()
+async def on_error(event: ErrorEvent) -> bool:
+    log.error("Unhandled error", exc_info=event.exception)
+    cb = event.update.callback_query
+    if cb:
+        await answer(cb, "⚠️ Something went wrong. Please try again.", True)
+    elif event.update.message:
+        with contextlib.suppress(Exception):
+            await reply(event.update.message, "⚠️ Something went wrong. Please try again.")
+    return True
+
+
+# ============================================================================ #
+# CALLBACK HANDLERS
+# ============================================================================ #
+@router.callback_query(Menu.filter())
+async def cb_menu(cb: CallbackQuery, callback_data: Menu):
+    uid, a = cb.from_user.id, callback_data.a
+    if not user_message(cb):
+        return await answer(cb, "Message too old — send /start", True)
+    if a == "main":
+        await present(cb, await view_main(uid))
+    elif a == "projects":
+        await present(cb, await view_projects(uid, callback_data.pg))
+    elif a == "new":
+        await present(cb, view_new())
+    elif a == "help":
+        await present(cb, view_help())
+    elif a == "logs":
+        v = await view_logs(uid)
+        if v == "noproj":
+            return await answer(cb, "❌ No active project!", True)
+        if v == "nolog":
+            return await answer(cb, "❌ No logs yet.", True)
+        await present(cb, v)
+    elif a == "stop":
+        keys = running_keys(uid)
+        if not keys:
+            return await answer(cb, "⚠️ No processes are running.", True)
+        if len(keys) == 1:
+            name = await stop_process(keys[0])
+            await answer(cb, f"🛑 Stopped {name}", True)
+            return await present(cb, await view_main(uid))
+        await present(cb, view_stop_select(uid))
+    await answer(cb)
+
+
+@router.callback_query(Proj.filter())
+async def cb_proj(cb: CallbackQuery, callback_data: Proj):
+    name = await D(callback_data.n)
+    if not name or not os.path.isdir(project_dir(cb.from_user.id, name)):
+        return await answer(cb, "❌ Project not found.", True)
+    await aset_active_project(cb.from_user.id, name)
+    await present(cb, (Rich().h(3, "✅ Active project updated").p(code(name)),
+                       kb([btn("📂 Open files", Fx(a="d", r=".").pack(), PRIMARY),
+                           btn("🏠 Menu", Menu(a="main").pack())])))
+    await answer(cb)
+
+
+@router.callback_query(Kill.filter())
+async def cb_kill(cb: CallbackQuery, callback_data: Kill):
+    uid = cb.from_user.id
+    proj, rel = await D(callback_data.p), await D(callback_data.r)
+    key = f"{uid}:{proj}:{rel}"
+    if is_running(key):
+        name = await stop_process(key)
+        await answer(cb, f"🛑 Stopped {name}", True)
+    else:
+        await answer(cb, "⚠️ Not running.", True)
+    if user_message(cb):
+        await present(cb, await view_main(uid))
+
+
+@router.callback_query(Log.filter())
+async def cb_log(cb: CallbackQuery, callback_data: Log):
+    uid = cb.from_user.id
+    fname = await D(callback_data.f) or "run.log"
+    if callback_data.a == "dl":
+        active = await aget_active_project(uid)
+        path = safe_join(project_dir(uid, active), fname) if active else None
+        if not path or not os.path.isfile(path):
+            return await answer(cb, "❌ Not found.", True)
+        if not user_message(cb):
+            return await answer(cb, "Message too old — reopen the logs.", True)
+        return await send_file(cb, path, cb.message.chat.id)
+    v = await view_logs(uid, fname)
+    if v in ("noproj", "nolog"):
+        return await answer(cb, "❌ Not found.", True)
+    changed = await ui.edit(bot, cb.message, *v)
+    await answer(cb, "✅ Refreshed!" if changed else "⚠️ No new logs.")
+
+
+@router.callback_query(Dash.filter())
+async def cb_dash(cb: CallbackQuery, callback_data: Dash):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await answer(cb, "❌ Only admins can view System Vitals.", True)
+    if not callback_data.ref and user_message(cb):
+        with contextlib.suppress(TelegramAPIError):
+            await ui.edit(bot, cb.message, Rich().h(3, "🔄 Fetching data…"))
+    try:
+        view = await view_dashboard(callback_data.v)
+    except Exception:
+        log.exception("view_dashboard failed")
+        if user_message(cb):                      # don't leave the panel stuck on "Fetching data…"
+            with contextlib.suppress(TelegramAPIError):
+                await ui.edit(bot, cb.message, Rich().h(3, "⚠️ Couldn't load vitals"),
+                              kb([btn("🔄 Retry", Dash(v=callback_data.v, ref=True).pack(), SUCCESS)]))
+        return await answer(cb, "⚠️ Dashboard failed — see logs.", True)
+    changed = await ui.edit(bot, cb.message, *view)
+    await answer(cb, ("✅ Dashboard refreshed!" if changed else "⚡ Already up to date!") if callback_data.ref else None)
+
+
+@router.callback_query(Fx.filter())
+async def cb_explorer(cb: CallbackQuery, callback_data: Fx):
+    uid, a = cb.from_user.id, callback_data.a
+    rel = await D(callback_data.r) or "."
+    active = await aget_active_project(uid)
+    if not active:
+        return await answer(cb, "❌ No active project!", True)
+    pdir = project_dir(uid, active)
+    target = safe_join(pdir, rel)
+    if not target:
+        return await answer(cb, "❌ Invalid path.", True)
+    if a == "d":
+        v = await view_explorer(uid, rel, callback_data.pg)
+        if not v:
+            return await answer(cb, "❌ Invalid path.", True)
+        await present(cb, v)
+    elif a == "f":
+        v = await view_file_actions(uid, rel)
+        if not v:
+            return await answer(cb, "❌ File not found.", True)
+        await present(cb, v)
+    elif a == "run":
+        if not user_message(cb):
+            return await answer(cb, "Message too old", True)
+        with contextlib.suppress(TelegramAPIError):
+            await cb.message.delete()
+        await answer(cb)
+        return spawn(start_process(cb.message.chat.id, uid, active, rel))
+    elif a in ("cf", "cd"):
+        icon, ok = ("📄", "xf") if a == "cf" else ("📁", "xd")
+        parent = Fx(a="f" if a == "cf" else "d", r=R(rel)).pack()
+        await present(cb, view_confirm(rel, Fx(a=ok, r=R(rel)).pack(), parent, icon))
+    elif a in ("xf", "xd"):
+        if rel in (".", "venv", ".git") or target == os.path.realpath(pdir):
+            return await answer(cb, "❌ Denied.", True)
+        if os.path.exists(target):
+            await asyncio.to_thread(shutil.rmtree if a == "xd" else os.remove, target)
+            await answer(cb, f"✅ Deleted {os.path.basename(rel)}", True)
+        else:
+            await answer(cb, "❌ Not found.", True)
+        v = await view_explorer(uid, os.path.dirname(rel) or ".")
+        if v:
+            await present(cb, v)
+        return
+    await answer(cb)
+
+
+@router.callback_query(Mf.filter())
+async def cb_myfiles(cb: CallbackQuery, callback_data: Mf):
+    uid, a = cb.from_user.id, callback_data.a
+    folder = await D(callback_data.p) if callback_data.p else ""
+    file = await D(callback_data.f) if callback_data.f else ""
+    if not user_message(cb):
+        return await answer(cb, "Message too old — send /myfiles", True)
+    if a == "main":
+        await present(cb, await view_myfiles(uid))
+    elif a == "fld":
+        v = await view_mf_folder(uid, folder, callback_data.pg)
+        if not v:
+            return await answer(cb, "❌ Folder not found.", True)
+        await present(cb, v, embed=True)
+    elif a == "fil":
+        v = await view_mf_file(uid, folder, file)
+        if not v:
+            return await answer(cb, "❌ File not found.", True)
+        await present(cb, v)
+    elif a == "tg":
+        sel = MSEL.setdefault((uid, folder), set())
+        path = safe_join(project_dir(uid, folder), file)
+        if not path or not os.path.isfile(path):
+            return await answer(cb, "❌ File not found.", True)
+        if file in sel:
+            sel.discard(file)                           # toggle back
+        else:
+            sel.add(file)
+        v = await view_mf_folder(uid, folder, callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "sa":
+        sel = MSEL.setdefault((uid, folder), set())
+        pdir = project_dir(uid, folder)
+        for n, d in await asyncio.to_thread(list_dir, pdir):
+            if not d and not is_running(f"{uid}:{folder}:{n}"):
+                sel.add(n)
+        v = await view_mf_folder(uid, folder, callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "sc":
+        MSEL.pop((uid, folder), None)
+        v = await view_mf_folder(uid, folder, callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "sd":
+        sel = MSEL.get((uid, folder))
+        if not sel:
+            return await answer(cb, "Nothing selected.", True)
+        await present(cb, view_mf_confirm(uid, folder, sel, callback_data.pg), embed=True)
+    elif a == "sy":
+        sel = MSEL.pop((uid, folder), set())
+        done = skipped = 0
+        for n in sel:
+            path = safe_join(project_dir(uid, folder), n)
+            if is_running(f"{uid}:{folder}:{n}") or not path or not os.path.isfile(path):
+                skipped += 1
+                continue
+            await asyncio.to_thread(os.remove, path)
+            done += 1
+        await answer(cb, f"✅ Deleted {done} file(s)" + (f", skipped {skipped}" if skipped else ""), True)
+        v = await view_mf_folder(uid, folder)
+        if v:
+            await present(cb, v, embed=True)
+        return
+    elif a == "run":
+        if not file.endswith(".py"):
+            return await answer(cb, "⚠️ Only Python scripts can be run.", True)
+        await aset_active_project(uid, folder)
+        with contextlib.suppress(TelegramAPIError):
+            await cb.message.delete()
+        await answer(cb)
+        return spawn(start_process(cb.message.chat.id, uid, folder, file))
+    elif a == "stp":
+        key = f"{uid}:{folder}:{file}"
+        if not is_running(key):
+            return await answer(cb, "⚠️ Script is not running.", True)
+        await stop_process(key)
+        await answer(cb, f"🛑 Stopped {file}", True)
+        v = await view_mf_file(uid, folder, file)
+        if v:
+            await present(cb, v)
+        return
+    elif a == "del":
+        await present(cb, view_confirm(file, Mf(a="dely", p=R(folder), f=R(file)).pack(),
+                                       Mf(a="fil", p=R(folder), f=R(file)).pack(), file_icon(file)))
+    elif a == "dely":
+        path = safe_join(project_dir(uid, folder), file)
+        if path and os.path.isfile(path):
+            await asyncio.to_thread(os.remove, path)
+            await answer(cb, f"✅ Deleted {file}", True)
+        else:
+            await answer(cb, "❌ File not found.", True)
+        v = await view_mf_folder(uid, folder)
+        if v:
+            await present(cb, v, embed=True)
+        return
+    elif a == "dl":
+        path = safe_join(project_dir(uid, folder), file)
+        if not path or not os.path.isfile(path):
+            return await answer(cb, "❌ File not found.", True)
+        return await send_file(cb, path, cb.message.chat.id)
+    await answer(cb)
+
+
+# ============================================================================ #
+# COMMANDS
+# ============================================================================ #
+IS_ADMIN = F.from_user.id.in_(ADMIN_IDS)
+
+
+async def need_project(message: Message) -> str | None:
+    active = await aget_active_project(message.from_user.id)
+    if not active:
+        await reply(message, "❌ No active project selected. Use /myprojects or /newproject.")
+    return active
+
+
+@router.message(Command("start", "menu"))
+async def cmd_start(message: Message):
+    await present(message, await view_main(message.from_user.id))
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    await present(message, view_help())
+
+
+@router.message(Command("myfiles"))
+async def cmd_myfiles(message: Message):
+    await present(message, await view_myfiles(message.from_user.id))
+
+
+@router.message(Command("myprojects"))
+async def cmd_myprojects(message: Message):
+    await present(message, await view_projects(message.from_user.id))
+
+
+@router.message(Command("dashboard", "stats"), IS_ADMIN)
+async def cmd_dashboard(message: Message):
+    await present(message, await view_dashboard("sys"))
+
+
+@router.message(Command("backup"), IS_ADMIN)
+async def cmd_backup(message: Message):
+    status = await reply(message, "⏳ Generating cloud backup…")
+    await perform_backup(status)
+
+
+def _apply_backup_zip(path: str) -> None:
+    for ext in ("-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.remove(DB_FILE + ext)
+    safe_extract(path, ".")
+    with contextlib.suppress(OSError):
+        os.remove(path)
+    setup_db()
+
+
+@router.message(Command("restore"), IS_ADMIN)
+async def cmd_restore(message: Message, command: CommandObject):
+    """/restore <direct link to a backup zip>   or   reply to a backup .zip with /restore (max 20 MB via Telegram)."""
+    url = (command.args or "").strip()
+    doc = message.reply_to_message.document if message.reply_to_message else None
+    if not url and not doc:
+        return await reply(message, "Usage:\n• <code>/restore https://direct-link/backup.zip</code>\n"
+                                    "• or reply to a backup .zip (max 20 MB) with <code>/restore</code>\n"
+                                    "For a big backup, upload it to any file host and send the <b>direct</b> download link.")
+    status = await reply(message, "📥 Downloading backup…")
+    tmp = "restore_tmp.zip"
+    try:
+        if url:
+            if not url.startswith(("http://", "https://")):
+                raise RuntimeError("the link must start with http:// or https://")
+            import aiohttp
+            done = 0
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as http:
+                async with http.get(url, allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"download failed: HTTP {resp.status}")
+                    with open(tmp, "wb") as f:
+                        async for chunk in resp.content.iter_chunked(1024 * 1024):
+                            f.write(chunk)
+                            done += len(chunk)
+                            if done > 2048 * MB:
+                                raise RuntimeError("file is over 2 GB")
+        else:
+            if doc.file_size and doc.file_size > MAX_DOWNLOAD:
+                raise RuntimeError(f"{format_size(doc.file_size)} is over Telegram's {format_size(MAX_DOWNLOAD)} bot "
+                                   "download limit. Use /restore with a direct link instead.")
+            await bot.download(doc, destination=tmp)
+        if not zipfile.is_zipfile(tmp):
+            raise RuntimeError("that is not a zip file (for Google Drive/Dropbox use a direct-download link).")
+        await edit_msg(status, "♻️ Restoring files, sessions and database…")
+        await asyncio.to_thread(_apply_backup_zip, tmp)
+        await edit_msg(status, "✅ <b>Restore complete!</b> Restart the bot so every script and session reloads.")
+    except Exception as exc:
+        log.exception("manual restore failed")
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        with contextlib.suppress(TelegramAPIError):
+            await edit_msg(status, f"⚠️ <b>Restore failed:</b>\n<pre>{esc(exc)}</pre>")
+
+
+@router.message(Command("broadcast"), IS_ADMIN)
+async def cmd_broadcast(message: Message, command: CommandObject):
+    if not command.args:
+        return await reply(message, "Usage: <code>/broadcast [message]</code>")
+    body = Rich().h(3, "📢 Admin Broadcast").quote(command.args)
+    sent = failed = 0
+    for uid in await aget_all_users():
+        for attempt in range(2):
+            try:
+                await ui.send(bot, uid, body)
+                sent += 1
+                break
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramAPIError:
+                failed += 1
+                break
+        await asyncio.sleep(0.05)               # stay under Telegram's flood limits
+    await ui.send(bot, message.chat.id, Rich().h(3, "✅ Broadcast finished")
+                  .table(["Delivered", "Failed"], [[sent, failed]]))
+
+
+@router.message(Command("newproject"))
+async def cmd_newproject(message: Message, command: CommandObject):
+    name = (command.args or "").strip()
+    if not name:
+        return await reply(message, "Usage: <code>/newproject [name]</code>")
+    if not re.fullmatch(r"[A-Za-z0-9\-]{1,40}", name):
+        return await reply(message, "❌ Invalid name (letters, numbers and - only).")
+    uid = message.from_user.id
+    pdir = project_dir(uid, name)
+    if os.path.exists(pdir):
+        return await reply(message, "⚠️ Project exists!")
+    msg = await reply(message, f"⏳ Creating <code>{esc(name)}</code>…")
+    os.makedirs(pdir, exist_ok=True)
+    await run_cmd(sys.executable, "-m", "venv", os.path.join(pdir, "venv"), timeout=300)
+    await aset_active_project(uid, name)
+    await edit_msg(msg, f"✅ <code>{esc(name)}</code> created and selected!")
+
+
+@router.message(Command("deleteproject"))
+async def cmd_deleteproject(message: Message, command: CommandObject):
+    name = (command.args or "").strip()
+    uid = message.from_user.id
+    if not valid_project(name):
+        return await reply(message, "Usage: <code>/deleteproject [name]</code>")
+    pdir = project_dir(uid, name)
+    if not os.path.isdir(pdir):
+        return await reply(message, "❌ Project not found.")
+    for k in [k for k in list(ACTIVE_PROCESSES) if k.startswith(f"{uid}:{name}:")]:
+        await stop_process(k)
+    await asyncio.to_thread(shutil.rmtree, pdir, True)
+    if await aget_active_project(uid) == name:
+        await aset_active_project(uid, None)
+    await reply(message, f"✅ Project <code>{esc(name)}</code> and all its processes deleted.")
+
+
+@router.message(Command("clone"))
+async def cmd_clone(message: Message, command: CommandObject):
+    parts = (command.args or "").split()
+    url = parts[0].split("/tree/")[0].split("?")[0].split("#")[0].rstrip("/") if parts else ""
+    if not re.fullmatch(r"https://[\w.\-]+/[\w.\-~%/]+", url):
+        return await reply(message, "Usage: <code>/clone https://github.com/user/repo</code>")
+    name = url.split("/")[-1].removesuffix(".git")
+    name = re.sub(r"[^a-zA-Z0-9\-]", "-", name)[:40] or "repo"
+    uid = message.from_user.id
+    pdir = project_dir(uid, name)
+    if os.path.exists(pdir):
+        return await reply(message, f"⚠️ Project <code>{esc(name)}</code> exists!")
+    msg = await reply(message, f"⏳ Cloning <code>{esc(name)}</code>…")
+    try:
+        os.makedirs(user_dir(uid), exist_ok=True)
+        env = {"GIT_TERMINAL_PROMPT": "0"}                    # private repo => fail fast instead of hanging
+        rc, out = await run_cmd("git", "clone", "--depth", "1", "--", url, pdir, timeout=600, env=env)
+        if rc != 0:
+            await asyncio.to_thread(shutil.rmtree, pdir, True)  # don't leave a half-cloned dir ("exists!" on retry)
+            hint = "\nInstall git on the host (apt install git)." if rc == 127 else ""
+            return await edit_msg(msg, f"❌ Failed.{hint}\n<pre>{esc(out[-600:])}</pre>")
+        await edit_msg(msg, "⏳ Creating virtual environment…")
+        vrc, vout = await run_cmd(sys.executable, "-m", "venv", os.path.join(pdir, "venv"), timeout=300)
+        await aset_active_project(uid, name)
+        note = "" if vrc == 0 else f"\n⚠️ Repo cloned, but venv failed:\n<pre>{esc(vout[-300:])}</pre>"
+        await edit_msg(msg, f"✅ Cloned <code>{esc(name)}</code>!{note}")
+    except Exception as exc:                                  # never fail silently on "Cloning…"
+        log.exception("clone failed")
+        await asyncio.to_thread(shutil.rmtree, pdir, True)
+        await edit_msg(msg, f"❌ Clone error: <code>{esc(str(exc)[:300])}</code>")
+
+
+@router.message(Command("run"))
+async def cmd_run(message: Message, command: CommandObject):
+    active = await need_project(message)
+    if active:
+        spawn(start_process(message.chat.id, message.from_user.id, active, (command.args or "main.py").strip()))
+
+
+@router.message(Command("stop"))
+async def cmd_stop(message: Message, command: CommandObject):
+    uid = message.from_user.id
+    keys = running_keys(uid)
+    if not keys:
+        return await reply(message, "⚠️ No processes are running.")
+    if command.args:
+        target = command.args.strip()
+        hits = [k for k in keys if k.endswith(f":{target}")]
+        if not hits:
+            return await reply(message, f"❌ No running process matches <code>{esc(target)}</code>.")
+        for k in hits:
+            await stop_process(k)
+        return await reply(message, f"🛑 Stopped <code>{esc(target)}</code>.")
+    if len(keys) == 1:
+        return await reply(message, f"🛑 Stopped <code>{esc(await stop_process(keys[0]))}</code>.")
+    await present(message, view_stop_select(uid))
+
+
+@router.message(Command("input"))
+async def cmd_input(message: Message, command: CommandObject):
+    uid = message.from_user.id
+    keys = running_keys(uid)
+    if not keys:
+        return await reply(message, "❌ No processes are running.")
+    if not command.args:
+        return await reply(message, "Usage: <code>/input [text]</code> or <code>/input [file.py] [text]</code>")
+    key, text = None, command.args
+    if len(keys) == 1:
+        key = keys[0]
+    else:
+        first, _, rest = command.args.partition(" ")
+        hits = [k for k in keys if k.endswith(f":{first}")]
+        if hits and rest:
+            key, text = hits[0], rest
+        else:
+            active = await aget_active_project(uid)
+            mine = [k for k in keys if k.startswith(f"{uid}:{active}:")]
+            if len(mine) == 1:
+                key = mine[0]
+    if not key:
+        return await reply(message, "⚠️ Multiple processes running. Specify: <code>/input [file.py] [text]</code>")
+    proc = ACTIVE_PROCESSES[key]
+    try:
+        proc.stdin.write((text + "\n").encode())
+        await asyncio.wait_for(proc.stdin.drain(), 10)
+    except (BrokenPipeError, ConnectionResetError, asyncio.TimeoutError):
+        return await reply(message, "❌ Could not write to the process (it may have exited).")
+    with contextlib.suppress(TelegramAPIError):
+        await message.delete()                    # don't leave OTPs/passwords sitting in the chat
+    await reply(message, f"⌨️ Input sent to <code>{esc(RUNNING_SCRIPTS.get(key, key))}</code>.")
+
+
+@router.message(Command("logs"))
+async def cmd_logs(message: Message, command: CommandObject):
+    v = await view_logs(message.from_user.id, (command.args or "run.log").strip())
+    if v == "noproj":
+        return await reply(message, "❌ No active project selected.")
+    if v == "nolog":
+        return await reply(message, "❌ No logs found there.")
+    await present(message, v)
+
+
+@router.message(Command("tree"))
+async def cmd_tree(message: Message):
+    active = await need_project(message)
+    if not active:
+        return
+
+    def gen(path, prefix=""):
+        out = ""
+        items = [n for n, _ in list_dir(path)]
+        for idx, name in enumerate(items):
+            last = idx == len(items) - 1
+            out += f"{prefix}{'└── ' if last else '├── '}{name}\n"
+            full = os.path.join(path, name)
+            if os.path.isdir(full):
+                out += gen(full, prefix + ("    " if last else "│   "))
+        return out
+    tree = await asyncio.to_thread(gen, project_dir(message.from_user.id, active))
+    r = Rich().h(2, "🌳 Structure of ", code(active)).pre(f"{active}/\n{tree}" if tree.strip() else "(empty)")
+    await present(message, (r, None))
+
+
+@router.message(Command("export"))
+async def cmd_export(message: Message):
+    active = await need_project(message)
+    if not active:
+        return
+    pdir = project_dir(message.from_user.id, active)
+    zip_path = f"{pdir}.zip"
+    msg = await reply(message, "⏳ Creating ZIP…")
+    try:
+        await asyncio.to_thread(zip_dir, pdir, zip_path)
+        size = os.path.getsize(zip_path)
+        if size > MAX_UPLOAD:
+            return await edit_msg(msg, f"❌ ZIP is {format_size(size)} — over Telegram's {format_size(MAX_UPLOAD)} bot limit.")
+        await edit_msg(msg, "📤 Uploading…")
+        await message.answer_document(FSInputFile(zip_path), caption=f"📦 <b>Exported:</b> <code>{esc(active)}</code>")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(zip_path)
+
+
+@router.message(Command("import"))
+async def cmd_import(message: Message):
+    await present(message, (Rich().h(3, "📥 How to import")
+                            .ol([Raw(f"Use {code('/newproject name')}"), "Send me the .zip file"]), None))
+
+
+@router.message(Command("rename"))
+async def cmd_rename(message: Message, command: CommandObject):
+    active = await need_project(message)
+    if not active:
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2:
+        return await reply(message, "Usage: <code>/rename [old] [new]</code>")
+    pdir = project_dir(message.from_user.id, active)
+    old, new = safe_join(pdir, parts[0]), safe_join(pdir, parts[1])
+    if not old or not new:
+        return await reply(message, "❌ Invalid path.")
+    if not os.path.exists(old):
+        return await reply(message, "❌ Not found.")
+    os.makedirs(os.path.dirname(new), exist_ok=True)
+    os.rename(old, new)
+    await reply(message, f"✅ Renamed <code>{esc(parts[0])}</code> to <code>{esc(parts[1])}</code>.")
+
+
+@router.message(Command("rmdir"))
+async def cmd_rmdir(message: Message, command: CommandObject):
+    active = await need_project(message)
+    if not active:
+        return
+    name = (command.args or "").strip()
+    if not name:
+        return await reply(message, "Usage: <code>/rmdir [folder_name]</code>")
+    pdir = project_dir(message.from_user.id, active)
+    target = safe_join(pdir, name)
+    if name in ("venv", ".git", ".") or not target or target == os.path.realpath(pdir):
+        return await reply(message, "❌ Denied.")
+    if os.path.isdir(target):
+        await asyncio.to_thread(shutil.rmtree, target)
+        await reply(message, f"✅ <code>{esc(name)}</code> deleted.")
+    else:
+        await reply(message, "❌ Not found.")
+
+
+@router.message(Command("installreqs"))
+async def cmd_installreqs(message: Message):
+    active = await need_project(message)
+    if not active:
+        return
+    pdir = project_dir(message.from_user.id, active)
+    req = os.path.join(pdir, "requirements.txt")
+    if not os.path.exists(req):
+        return await reply(message, "❌ <code>requirements.txt</code> not found.")
+    msg = await reply(message, "⏳ Installing…")
+    rc, out = await run_cmd(venv_python(pdir), "-m", "pip", "install", "-r", req, cwd=pdir)
+    await edit_msg(msg, "✅ Dependencies installed!" if rc == 0 else f"⚠️ Install problems:\n<pre>{esc(out[-700:])}</pre>")
+
+
+# ---- file upload ----
+@router.message(F.document, F.chat.type == "private")
+async def on_document(message: Message):
+    uid = message.from_user.id
+    active = await need_project(message)
+    if not active:
+        return
+    doc = message.document
+    if doc.file_size and doc.file_size > MAX_DOWNLOAD:
+        return await reply(message, f"❌ File is {format_size(doc.file_size)} — Telegram bots can only download "
+                                    f"{format_size(MAX_DOWNLOAD)}. Send a smaller file or use /clone.")
+    pdir = project_dir(uid, active)
+    name = os.path.basename(doc.file_name or "upload.bin")
+    path = safe_join(pdir, name)
+    if not path:
+        return await reply(message, "❌ Invalid file name.")
+    msg = await reply(message, "📥 Downloading…")
+    await bot.download(doc, destination=path)
+    if name.lower().endswith(".zip"):
+        try:
+            await asyncio.to_thread(safe_extract, path, pdir)
+        except (zipfile.BadZipFile, ValueError) as exc:
+            return await edit_msg(msg, f"❌ Bad archive: <code>{esc(exc)}</code>")
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    await edit_msg(msg, f"✅ Saved to <code>{esc(active)}</code>")
+
+
+# ---- file actions: view / download / rename / run / logs / delete ----
+class Ren(StatesGroup):
+    name = State()
+
+
+@router.callback_query(Fa.filter())
+async def cb_file(cb: CallbackQuery, callback_data: Fa, state: FSMContext):
+    uid, a, mode = cb.from_user.id, callback_data.a, callback_data.m
+    proj, rel = await D(callback_data.p), await D(callback_data.r)
+    msg = user_message(cb)
+    if not proj or not rel or not msg:
+        return await answer(cb, "Button expired. Reopen the file.", True)
+    path = safe_join(project_dir(uid, proj), rel)
+    if a != "rc" and (not path or not os.path.isfile(path)):
+        return await answer(cb, "File not found.", True)
+    key = f"{uid}:{proj}:{rel}"
+    P, F_ = R(proj), R(rel)
+    A = lambda act, **kw: Fa(a=act, p=P, r=F_, m=mode, **kw).pack()   # noqa: E731
+
+    async def panel():
+        v = await view_file_panel(uid, proj, rel, mode)
+        if v:
+            await present(cb, v)
+
+    async def back_to_list():
+        if mode == "x":
+            await aset_active_project(uid, proj)
+            v = await view_explorer(uid, os.path.dirname(rel) or ".")
+        else:
+            v = await view_mf_folder(uid, proj)
+        if v:
+            await present(cb, v, embed=(mode != "x"))
+
+    if a == "o":
+        await panel()
+    elif a == "v":
+        page, err = await asyncio.to_thread(read_text_page, path, callback_data.pg)
+        if err:
+            return await answer(cb, err, True)
+        chunk, pg, pages = page
+        ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
+        r = (Rich().h(3, "Viewing ", code(rel)).pre(chunk or "(empty file)", lang=LANG.get(ext))
+             .footer(f"Page {pg + 1} of {pages}"))
+        rows = [nav_row(pg, pages, lambda p: A("v", pg=p)),
+                [btn("Download", A("dl")), btn("Rename", A("ren"))], [btn("Back to file", A("o"))]]
+        await ui.edit(bot, msg, r, kb(*rows))
+    elif a == "dl":
+        return await send_file(cb, path, msg.chat.id)
+    elif a == "ren":
+        if is_running(key):
+            return await answer(cb, "Stop the script before renaming it.", True)
+        await state.set_state(Ren.name)
+        await state.update_data(p=proj, r=rel, m=mode)
+        await ui.send(bot, msg.chat.id, Rich().h(3, "Rename").p("Send the new name for ", code(rel), ".")
+                      .p("Folders are allowed, e.g. ", code("sub/new.py"), "."),
+                      kb([btn("Cancel", A("rc"))]))
+    elif a == "rc":
+        await state.clear()
+        with contextlib.suppress(TelegramAPIError):
+            await msg.delete()
+        return await answer(cb, "Cancelled.")
+    elif a == "run":
+        if not rel.endswith(".py"):
+            return await answer(cb, "Only Python scripts can be run.", True)
+        await aset_active_project(uid, proj)
+        with contextlib.suppress(TelegramAPIError):
+            await msg.delete()
+        await answer(cb)
+        return spawn(start_process(msg.chat.id, uid, proj, rel))
+    elif a == "stp":
+        if not is_running(key):
+            return await answer(cb, "Script is not running.", True)
+        await stop_process(key)
+        await answer(cb, f"Stopped {rel}", True)
+        return await panel()
+    elif a == "lg":
+        lp = os.path.join(project_dir(uid, proj), "run.log")
+        text = await asyncio.to_thread(tail_text, lp) if os.path.isfile(lp) else ""
+        r = Rich().h(3, "Logs ", code(f"{proj}/run.log")).pre(text or "(empty)", lang="log").footer(time.strftime("%H:%M:%S"))
+        changed = await ui.edit(bot, msg, r, kb([btn("Refresh", A("lg"), PRIMARY)], [btn("Back to file", A("o"))]))
+        return await answer(cb, None if changed else "No new logs.")
+    elif a == "del":
+        await present(cb, view_confirm(rel, A("dely"), A("o"), ""))
+    elif a == "dely":
+        if is_running(key):
+            await stop_process(key)
+        await asyncio.to_thread(os.remove, path)
+        await answer(cb, f"Deleted {os.path.basename(rel)}", True)
+        return await back_to_list()
+    await answer(cb)
+
+
+@router.message(Ren.name, F.text, ~F.text.startswith("/"))
+async def on_rename(message: Message, state: FSMContext):
+    data = await state.get_data()
+    uid, proj, rel, mode = message.from_user.id, data.get("p"), data.get("r"), data.get("m", "x")
+    new = (message.text or "").strip()
+    pdir = project_dir(uid, proj or "")
+    old_path, new_path = safe_join(pdir, rel or ""), safe_join(pdir, new)
+    if not proj or not old_path or not os.path.isfile(old_path):
+        await state.clear()
+        return await reply(message, "File no longer exists.")
+    if not new or len(new) > 150 or not new_path or new_path == os.path.realpath(pdir):
+        return await reply(message, "Invalid name. Send another name or /cancel.")
+    if os.path.exists(new_path):
+        return await reply(message, "That name already exists. Send another name or /cancel.")
+    if is_running(f"{uid}:{proj}:{rel}"):
+        await state.clear()
+        return await reply(message, "Stop the script before renaming it.")
+    os.makedirs(os.path.dirname(new_path), exist_ok=True)
+    os.rename(old_path, new_path)
+    await state.clear()
+    new_rel = os.path.relpath(new_path, os.path.realpath(pdir))
+    v = await view_file_panel(uid, proj, new_rel, mode)
+    await reply(message, f"Renamed to <code>{esc(new_rel)}</code>.")
+    if v:
+        await present(message, v)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await reply(message, "Cancelled.")
+
+
+# ============================================================================ #
+# OWNER / ADMIN PANEL  (every running script of every user)
+# ============================================================================ #
+def _split_key(key: str):
+    uid_s, proj, rel = key.split(":", 2)
+    return int(uid_s), proj, rel
+
+
+def _all_running() -> list[str]:
+    return sorted(k for k in list(ACTIVE_PROCESSES) if is_running(k))
+
+
+async def view_owner(pg: int = 0):
+    keys = _all_running()
+    r = Rich().h(1, "👑 Owner Panel")
+    clean = [btn("🧹 Inactive files & projects", Own(a="i").pack(), PRIMARY), btn("💾 Free space", Own(a="sp").pack(), PRIMARY)]
+    if not keys:
+        r.quote("No scripts are running right now.")
+        return r.footer(time.strftime("%H:%M:%S")), kb(
+            clean, [btn("🔄 Refresh", Own(a="l").pack(), PRIMARY)], [btn("🏠 Menu", Menu(a="main").pack())])
+    chunk, pg, pages = paginate(keys, pg, 10)
+    rows_t, rows_b = [], []
+    for k in chunk:
+        uid, proj, rel = _split_key(k)
+        p = ACTIVE_PROCESSES[k]
+        mem = await asyncio.to_thread(_proc_mem, p.pid)
+        rows_t.append([await user_label(uid), f"{proj}/{rel}", p.pid, f"{mem:.0f} MB",
+                       format_uptime(time.time() - START_TIMES.get(k, time.time()))])
+        rows_b.append([btn(f"{proj}/{rel}", Own(a="v", k=R(k)).pack(), SUCCESS, raw=True)])
+    r.h(3, f"▶️ {len(keys)} running").table(["Owner", "Script", "PID", "RAM", "Up"], rows_t)
+    r.footer(f"Tap a script to inspect, stop or delete · {time.strftime('%H:%M:%S')}")
+    rows_b.append(nav_row(pg, pages, lambda x: Own(a="l", pg=x).pack()))
+    rows_b.append([btn("🛑 Stop ALL", Own(a="sa").pack(), DANGER), btn("🔄 Refresh", Own(a="l", pg=pg).pack(), PRIMARY)])
+    rows_b.append(clean)
+    rows_b.append([btn("🏠 Menu", Menu(a="main").pack())])
+    return r, kb(*rows_b)
+
+
+# ---- inactive files & projects manager (owner) ----
+# Selection is a checklist; every row has a toggle button (tap again = toggle back).
+# Item ids: "uid:project" (whole project) or "uid:project:relative/path" (single file).
+SEL: dict[int, set[str]] = {}            # admin id -> selected item ids
+SEL_MAX = 200
+INACT_PAGE = 8
+
+
+def _mtime(path: str) -> float:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def _age(ts: float) -> str:
+    sec = max(0, time.time() - ts)
+    if sec >= 86400:
+        return f"{int(sec // 86400)}d ago"
+    if sec >= 3600:
+        return f"{int(sec // 3600)}h ago"
+    return "just now"
+
+
+def _all_user_ids() -> list[int]:
+    out: list[int] = []
+    with contextlib.suppress(OSError):
+        for n in os.listdir(BASE_DIR):
+            if n.startswith("user_") and n[5:].isdigit() and os.path.isdir(os.path.join(BASE_DIR, n)):
+                out.append(int(n[5:]))
+    return sorted(out)
+
+
+def _project_busy(uid: int, proj: str) -> bool:
+    return any(k.startswith(f"{uid}:{proj}:") and is_running(k) for k in list(ACTIVE_PROCESSES))
+
+
+def _walk_files(pdir: str) -> list[str]:
+    out: list[str] = []
+    for root, dirs, files in os.walk(pdir):
+        dirs[:] = [d for d in dirs if visible(d)]
+        out.extend(os.path.relpath(os.path.join(root, f), pdir) for f in files if visible(f))
+    return sorted(out, key=str.lower)
+
+
+def _parse_item(item: str):
+    parts = item.split(":", 2)
+    try:
+        uid = int(parts[0])
+    except ValueError:
+        return None
+    if len(parts) < 2 or not valid_project(parts[1]):
+        return None
+    return uid, parts[1], (parts[2] if len(parts) == 3 else None)
+
+
+def _ctx_of(item: str) -> str:
+    """The list an item lives in: projects live under 'uid', files under 'uid:project'."""
+    parts = item.split(":", 2)
+    return parts[0] if len(parts) == 2 else f"{parts[0]}:{parts[1]}"
+
+
+def _scan_ctx(ctx: str):
+    """Blocking scan. ctx '' = users, 'uid' = projects, 'uid:project' = files. Last tuple item is `busy`."""
+    if not ctx:
+        return "users", [(uid, len(names), len(running_keys(uid)))
+                         for uid in _all_user_ids() if (names := project_names(uid))]
+    parts = ctx.split(":", 1)
+    try:
+        uid = int(parts[0])
+    except ValueError:
+        return None
+    if len(parts) == 1:
+        rows = []
+        for name in project_names(uid):
+            pdir = project_dir(uid, name)
+            files = _walk_files(pdir)
+            last = max((_mtime(os.path.join(pdir, f)) for f in files), default=_mtime(pdir))
+            rows.append((f"{uid}:{name}", name, len(files), last, _project_busy(uid, name)))
+        return "projects", rows
+    proj = parts[1]
+    pdir = project_dir(uid, proj)
+    if not valid_project(proj) or not os.path.isdir(pdir):
+        return None
+    rows = []
+    for rel in _walk_files(pdir):
+        full = os.path.join(pdir, rel)
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            continue
+        rows.append((f"{uid}:{proj}:{rel}", rel, size, _mtime(full), is_running(f"{uid}:{proj}:{rel}")))
+    return "files", rows
+
+
+def _mark(selected: bool) -> str:
+    return "☑" if selected else "☐"
+
+
+async def view_inactive(admin: int, ctx: str = "", pg: int = 0):
+    scanned = await asyncio.to_thread(_scan_ctx, ctx)
+    if scanned is None:
+        return None
+    kind, rows = scanned
+    sel = SEL.setdefault(admin, set())
+    r = Rich().h(1, "🧹 Inactive cleanup")
+    btns: list[list] = []
+
+    if kind == "users":
+        chunk, pg, pages = paginate(rows, pg, 10)
+        if chunk:
+            r.p("Pick a user to browse their projects and files.")
+            r.table(["User", "Projects", "Running"], [[await user_label(u), n, live] for u, n, live in chunk])
+        else:
+            r.quote("No user projects on disk.")
+        btns += [[btn(f"{u} · {n} project(s)", Own(a="i", k=R(str(u))).pack(), PRIMARY, raw=True)] for u, n, _ in chunk]
+        nav = lambda x: Own(a="i", pg=x).pack()                     # noqa: E731
+        back = [btn("🔙 Owner Panel", Own(a="l").pack())]
+    elif kind == "projects":
+        uid = int(ctx)
+        chunk, pg, pages = paginate(rows, pg, INACT_PAGE)
+        r.h(2, "📁 Projects of ", await user_label(uid))
+        r.quote("Select what to delete · 🔒 = has a running script (locked)")
+        if chunk:
+            r.checklist([
+                (Raw(f"{code(name)} · {n} file(s) · changed {_age(last)}" + (" · 🔒 running" if busy else "")), item in sel)
+                for item, name, n, last, busy in chunk])
+        else:
+            r.quote("This user has no projects.")
+        for item, name, n, last, busy in chunk:
+            row = []
+            if not busy:
+                row.append(btn(f"{_mark(item in sel)} {name}", Own(a="t", k=R(item), pg=pg).pack(),
+                               DANGER if item in sel else None, raw=True))
+            row.append(btn("Files", Own(a="i", k=R(item)).pack(), SUCCESS if busy else PRIMARY))
+            btns.append(row)
+        nav = lambda x: Own(a="i", k=R(ctx), pg=x).pack()           # noqa: E731
+        back = [btn("🔙 Users", Own(a="i").pack())]
+    else:
+        uid, proj = int(ctx.split(":", 1)[0]), ctx.split(":", 1)[1]
+        chunk, pg, pages = paginate(rows, pg, INACT_PAGE)
+        r.h(2, "📄 Files in ", code(proj))
+        r.quote("Select what to delete · 🔒 = running (locked)")
+        if chunk:
+            r.checklist([
+                (Raw(f"{code(rel)} · {format_size(size)} · {_age(last)}" + (" · 🔒 running" if busy else "")), item in sel)
+                for item, rel, size, last, busy in chunk])
+        else:
+            r.quote("No files in this project.")
+        for item, rel, size, last, busy in chunk:
+            if not busy:
+                btns.append([btn(f"{_mark(item in sel)} {rel}", Own(a="t", k=R(item), pg=pg).pack(),
+                                 DANGER if item in sel else None, raw=True)])
+        nav = lambda x: Own(a="i", k=R(ctx), pg=x).pack()           # noqa: E731
+        back = [btn("🔙 Projects", Own(a="i", k=R(str(uid))).pack())]
+
+    btns.append(nav_row(pg, pages, nav))
+    if kind != "users":
+        btns.append([btn("Select all inactive", Own(a="ia", k=R(ctx), pg=pg).pack(), PRIMARY),
+                     btn("Clear selection", Own(a="ic", k=R(ctx), pg=pg).pack())])
+    if sel:
+        btns.append([btn(f"Delete selected ({len(sel)})", Own(a="id", k=R(ctx), pg=pg).pack(), DANGER)])
+    btns.append(back)
+    if kind != "users":
+        r.xquote("How it works: tap an item's button to select it, tap it again to toggle it back. ",
+                 "Select all inactive skips running items. Nothing is deleted until you confirm.")
+    r.footer(f"{len(sel)} selected · page {pg + 1}/{pages} · {time.strftime('%H:%M:%S')}")
+    return r, kb(*btns)
+
+
+def view_inactive_confirm(sel: set[str], ctx: str, pg: int):
+    projects = sorted(i for i in sel if len(i.split(":", 2)) == 2)
+    files = sorted(i for i in sel if len(i.split(":", 2)) == 3)
+    shown = [(Raw(f"💣 {code(i.replace(':', ' / ', 1))}"), True) for i in projects[:15]]
+    shown += [(Raw(f"📄 {code(i.replace(':', ' / '))}"), True) for i in files[:max(0, 30 - len(shown))]]
+    more = len(sel) - len(shown)
+    r = (Rich().h(2, "⚠️ Confirm cleanup")
+         .p("These items will be permanently deleted. Running scripts are skipped automatically.")
+         .quote(f"💣 {len(projects)} project(s) · 📄 {len(files)} file(s)")
+         .checklist(shown)
+         .xquote("Safety rules: running scripts are skipped, files inside a deleted project go with it, ",
+                 "and hidden folders such as venv are never listed as files."))
+    r.footer(f"… and {more} more" if more > 0 else "This cannot be undone")
+    return r, kb([btn("Yes, delete", Own(a="iy", k=R(ctx), pg=pg).pack(), DANGER)],
+                 [btn("Cancel", Own(a="i", k=R(ctx), pg=pg).pack())])
+
+
+async def delete_selected(admin: int) -> tuple[int, int, int]:
+    sel = SEL.pop(admin, set())
+    projects = [i for i in sel if len(i.split(":", 2)) == 2]
+    files = [i for i in sel if len(i.split(":", 2)) == 3]
+    n_proj = n_files = skipped = 0
+    gone: set[tuple[int, str]] = set()
+    for item in projects:
+        parsed = _parse_item(item)
+        if not parsed:
+            skipped += 1
+            continue
+        uid, proj, _ = parsed
+        pdir = project_dir(uid, proj)
+        if _project_busy(uid, proj) or not os.path.isdir(pdir):
+            skipped += 1
+            continue
+        await asyncio.to_thread(shutil.rmtree, pdir, True)
+        if await aget_active_project(uid) == proj:
+            await aset_active_project(uid, None)
+        gone.add((uid, proj))
+        n_proj += 1
+    for item in files:
+        parsed = _parse_item(item)
+        if not parsed or not parsed[2]:
+            skipped += 1
+            continue
+        uid, proj, rel = parsed
+        if (uid, proj) in gone:
+            continue                                  # already removed with its project
+        path = safe_join(project_dir(uid, proj), rel)
+        if is_running(f"{uid}:{proj}:{rel}") or not path or not os.path.isfile(path):
+            skipped += 1
+            continue
+        await asyncio.to_thread(os.remove, path)
+        n_files += 1
+    return n_proj, n_files, skipped
+
+
+def _fsize(p: str) -> int:
+    try:
+        return os.lstat(p).st_size
+    except OSError:
+        return 0
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        total += sum(_fsize(os.path.join(root, f)) for f in files)
+    return total
+
+
+def _trim_log(path: str, keep: int) -> None:
+    """Keep only the newest `keep` bytes, in place (the running script's append handle stays valid)."""
+    try:
+        with open(path, "r+b") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= keep:
+                return
+            f.seek(size - keep)
+            data = f.read()
+            nl = data.find(b"\n")
+            f.seek(0)
+            f.write(data[nl + 1:] if nl != -1 else data)
+            f.truncate()
+    except OSError:
+        pass
+
+
+def _projects():
+    return [(uid, proj) for uid in _all_user_ids() for proj in project_names(uid)]
+
+
+def _pyc_dirs(root_dir: str) -> list[str]:
+    out = []
+    for root, dirs, _ in os.walk(root_dir):
+        if "__pycache__" in dirs:
+            out.append(os.path.join(root, "__pycache__"))
+            dirs.remove("__pycache__")
+    return out
+
+
+def _tmp_files() -> list[str]:
+    out = [f for f in ("system_backup.zip", "restore_tmp.zip", "restore_tmp.zip.part", "runner_panel.snapshot") if os.path.isfile(f)]
+    for uid in _all_user_ids():
+        ud = user_dir(uid)
+        with contextlib.suppress(OSError):
+            out += [os.path.join(ud, n) for n in os.listdir(ud)
+                    if n.endswith(".zip") and os.path.isfile(os.path.join(ud, n))]
+    return out
+
+
+def _idle_venvs() -> list[str]:
+    busy = {tuple(k.split(":", 2)[:2]) for k in list(ACTIVE_PROCESSES) if is_running(k)}
+    busy |= {tuple(k.split(":", 2)[:2]) for k in list(STARTING)}
+    out = []
+    for uid, proj in _projects():
+        v = os.path.join(project_dir(uid, proj), "venv")
+        if os.path.isdir(v) and (str(uid), proj) not in busy:
+            out.append(v)
+    return out
+
+
+SPACE_ITEMS = {
+    "pyc": ("Python cache", "__pycache__ folders, rebuilt automatically"),
+    "pip": ("pip cache", "downloaded package files"),
+    "logs": ("Old logs", "run.log trimmed to its newest 256 KB"),
+    "tmp": ("Temp files", "leftover backup / export zips"),
+    "venv": ("Idle environments", "venv of projects with nothing running; rebuilt on next Run (first start is slower)"),
+}
+SPACE_DEFAULT = {"pyc", "pip", "logs", "tmp"}
+SPACE_SEL: dict[int, set[str]] = {}
+
+
+def _scan_space() -> dict[str, int]:
+    sizes = dict.fromkeys(SPACE_ITEMS, 0)
+    for uid, proj in _projects():
+        pdir = project_dir(uid, proj)
+        sizes["pyc"] += sum(_dir_size(d) for d in _pyc_dirs(pdir))
+        sizes["logs"] += max(0, _fsize(os.path.join(pdir, "run.log")) - LOG_KEEP)
+    sizes["pip"] = _dir_size(PIP_CACHE) if os.path.isdir(PIP_CACHE) else 0
+    sizes["tmp"] = sum(_fsize(p) for p in _tmp_files())
+    sizes["venv"] = sum(_dir_size(v) for v in _idle_venvs())
+    return sizes
+
+
+def _clean_space(sel: set[str]) -> None:
+    if "pyc" in sel:
+        for uid, proj in _projects():
+            for d in _pyc_dirs(project_dir(uid, proj)):
+                shutil.rmtree(d, True)
+    if "pip" in sel:
+        shutil.rmtree(PIP_CACHE, True)
+    if "logs" in sel:
+        for uid, proj in _projects():
+            _trim_log(os.path.join(project_dir(uid, proj), "run.log"), LOG_KEEP)
+    if "tmp" in sel:
+        for p in _tmp_files():
+            with contextlib.suppress(OSError):
+                os.remove(p)
+    if "venv" in sel:
+        for v in _idle_venvs():
+            shutil.rmtree(v, True)
+
+
+async def view_space(admin: int):
+    sizes = await asyncio.to_thread(_scan_space)
+    sel = SPACE_SEL.setdefault(admin, set(SPACE_DEFAULT))
+    disk = psutil.disk_usage("/")
+    r = (Rich().h(1, "💾 Free space")
+         .table(["Disk", "Value"], [["Used", f"{format_size(disk.used)} / {format_size(disk.total)} ({disk.percent:.0f}%)"],
+                                    ["Free", format_size(disk.free)]])
+         .quote("Tick what to clean, then press Clean selected")
+         .checklist([(f"{label} · {format_size(sizes[k])}", k in sel) for k, (label, _) in SPACE_ITEMS.items()])
+         .xquote(" · ".join(f"{label}: {note}" for label, note in SPACE_ITEMS.values())))
+    total = sum(sizes[k] for k in sel)
+    r.footer(f"{len(sel)} selected · about {format_size(total)} can be freed")
+    rows = [[btn(f"{_mark(k in sel)} {label}", Own(a="spt", k=k).pack(), DANGER if k in sel and k == "venv" else (SUCCESS if k in sel else None), raw=True)]
+            for k, (label, _) in SPACE_ITEMS.items()]
+    if sel:
+        rows.append([btn(f"Clean selected ({format_size(total)})", Own(a="spy").pack(), SUCCESS)])
+    rows.append([btn("🔄 Rescan", Own(a="sp").pack(), PRIMARY), btn("🔙 Owner Panel", Own(a="l").pack())])
+    return r, kb(*rows)
+
+
+async def view_owner_detail(key: str):
+    if not is_running(key):
+        return None
+    uid, proj, rel = _split_key(key)
+    p = ACTIVE_PROCESSES[key]
+    mem = await asyncio.to_thread(_proc_mem, p.pid)
+    r = (Rich().h(2, "⚙️ Script Details").table(["Field", "Value"], [
+        ["👤 Owner", await user_label(uid)], ["📁 Project", code(proj)], ["📄 Script", code(rel)],
+        ["🔢 PID", p.pid], ["📟 RAM", f"{mem:.0f} MB"],
+        ["⏱️ Uptime", format_uptime(time.time() - START_TIMES.get(key, time.time()))]]))
+    k = R(key)
+    return r, kb(
+        [btn("🛑 Stop", Own(a="s", k=k).pack(), DANGER), btn("📜 Logs", Own(a="lg", k=k).pack(), PRIMARY)],
+        [btn("🗑 Stop & delete file", Own(a="df", k=k).pack(), DANGER)],
+        [btn("💣 Delete whole project", Own(a="dp", k=k).pack(), DANGER)],
+        [btn("🔙 Back", Own(a="l").pack())],
+    )
+
+
+@router.callback_query(Own.filter())
+async def cb_owner(cb: CallbackQuery, callback_data: Own):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await answer(cb, "❌ Owner only.", True)
+    if not user_message(cb):
+        return await answer(cb, "Message too old — send /owner", True)
+    a = callback_data.a
+    key = await D(callback_data.k) if callback_data.k else ""
+    back = Own(a="l").pack()
+    if a == "l":
+        await present(cb, await view_owner(callback_data.pg))
+    elif a == "v":
+        v = await view_owner_detail(key)
+        if not v:
+            await answer(cb, "⚠️ No longer running.", True)
+            return await present(cb, await view_owner())
+        await present(cb, v)
+    elif a == "s":
+        name = await stop_process(key)
+        await answer(cb, f"🛑 Stopped {name}", True)
+        return await present(cb, await view_owner())
+    elif a == "lg":
+        uid, proj, rel = _split_key(key)
+        path = os.path.join(project_dir(uid, proj), "run.log")
+        text = await asyncio.to_thread(tail_text, path) if os.path.isfile(path) else ""
+        r = (Rich().h(3, "📜 Logs · ", code(f"{proj}/{rel}")).pre(text or "(empty)", lang="log")
+             .footer(time.strftime("%H:%M:%S")))
+        changed = await ui.edit(bot, cb.message, r, kb(
+            [btn("🔄 Refresh", Own(a="lg", k=R(key)).pack(), PRIMARY)], [btn("🔙 Back", Own(a="v", k=R(key)).pack())]))
+        return await answer(cb, None if changed else "⚠️ No new logs.")
+    elif a in ("df", "dp"):
+        uid, proj, rel = _split_key(key)
+        what = f"file {proj}/{rel} (owner {uid})" if a == "df" else f"project {proj} (owner {uid}) with ALL its files"
+        await present(cb, view_confirm(what, Own(a=a + "y", k=R(key)).pack(), Own(a="v", k=R(key)).pack(),
+                                       "📄" if a == "df" else "💣"))
+    elif a == "dfy":
+        uid, proj, rel = _split_key(key)
+        await stop_process(key)
+        path = safe_join(project_dir(uid, proj), rel)
+        if path and os.path.isfile(path):
+            await asyncio.to_thread(os.remove, path)
+        await answer(cb, f"✅ Stopped and deleted {proj}/{rel}", True)
+        return await present(cb, await view_owner())
+    elif a == "dpy":
+        uid, proj, _ = _split_key(key)
+        for k in [k for k in list(ACTIVE_PROCESSES) if k.startswith(f"{uid}:{proj}:")]:
+            await stop_process(k)
+        await asyncio.to_thread(shutil.rmtree, project_dir(uid, proj), True)
+        if await aget_active_project(uid) == proj:
+            await aset_active_project(uid, None)
+        await answer(cb, f"✅ Project {proj} deleted", True)
+        return await present(cb, await view_owner())
+    elif a == "i":
+        v = await view_inactive(cb.from_user.id, key, callback_data.pg)
+        if not v:
+            return await answer(cb, "❌ Nothing there anymore.", True)
+        await present(cb, v, embed=True)
+    elif a == "t":
+        if not _parse_item(key):
+            return await answer(cb, "❌ Invalid item.", True)
+        sel = SEL.setdefault(cb.from_user.id, set())
+        if key in sel:
+            sel.discard(key)                                  # toggle back
+        elif len(sel) >= SEL_MAX:
+            return await answer(cb, f"Selection limit is {SEL_MAX} items.", True)
+        else:
+            sel.add(key)
+        v = await view_inactive(cb.from_user.id, _ctx_of(key), callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "ia":
+        scanned = await asyncio.to_thread(_scan_ctx, key)
+        if scanned and scanned[0] != "users":
+            sel = SEL.setdefault(cb.from_user.id, set())
+            for row in scanned[1]:
+                if not row[-1] and len(sel) < SEL_MAX:
+                    sel.add(row[0])
+        v = await view_inactive(cb.from_user.id, key, callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "ic":
+        SEL.pop(cb.from_user.id, None)
+        v = await view_inactive(cb.from_user.id, key, callback_data.pg)
+        if v:
+            await present(cb, v, embed=True)
+    elif a == "id":
+        sel = SEL.get(cb.from_user.id)
+        if not sel:
+            return await answer(cb, "Nothing selected.", True)
+        await present(cb, view_inactive_confirm(sel, key, callback_data.pg), embed=True)
+    elif a == "iy":
+        n_proj, n_files, skipped = await delete_selected(cb.from_user.id)
+        r = (Rich().h(2, "✅ Cleanup finished")
+             .table(["Projects", "Files", "Skipped"], [[n_proj, n_files, skipped]])
+             .quote("Running scripts are never deleted.")
+             .footer(time.strftime("%H:%M:%S")))
+        await answer(cb, f"✅ Deleted {n_proj} project(s), {n_files} file(s)", True)
+        return await present(cb, (r, kb([btn("Back to cleanup", Own(a="i").pack(), PRIMARY)],
+                                        [btn("🔙 Owner Panel", Own(a="l").pack())])), embed=True)
+    elif a == "lc":
+        await present(cb, await view_log_cleanup())
+    elif a == "lcy":
+        n, freed = await asyncio.to_thread(_clean_logs)
+        await answer(cb, f"✅ Cleaned {n} log file(s), freed {format_size(freed)}", True)
+        return await present(cb, await view_log_cleanup())
+    elif a == "sp":
+        await present(cb, await view_space(cb.from_user.id), embed=True)
+    elif a == "spt":
+        sel = SPACE_SEL.setdefault(cb.from_user.id, set(SPACE_DEFAULT))
+        if key in SPACE_ITEMS:
+            sel.symmetric_difference_update({key})          # toggle on / toggle back
+        await present(cb, await view_space(cb.from_user.id), embed=True)
+    elif a == "spy":
+        sel = set(SPACE_SEL.get(cb.from_user.id) or SPACE_DEFAULT)
+        before = psutil.disk_usage("/").free
+        await answer(cb, "🧹 Cleaning…")
+        await asyncio.to_thread(_clean_space, sel)
+        free = psutil.disk_usage("/").free
+        r = (Rich().h(2, "✅ Space freed")
+             .table(["Freed", "Free now"], [[format_size(max(0, free - before)), format_size(free)]])
+             .footer(", ".join(SPACE_ITEMS[k][0] for k in SPACE_ITEMS if k in sel)))
+        return await present(cb, (r, kb([btn("Back to Free space", Own(a="sp").pack(), PRIMARY)],
+                                        [btn("🔙 Owner Panel", Own(a="l").pack())])), embed=True)
+    elif a == "sa":
+        n = len(_all_running())
+        await present(cb, (Rich().h(2, "⚠️ Stop ALL scripts").p(f"This stops {n} running script(s) for every user."),
+                           kb([btn("✅ Yes, stop all", Own(a="say").pack(), DANGER)], [btn("❌ Cancel", back)])))
+    elif a == "say":
+        keys = _all_running()
+        for k in keys:
+            await stop_process(k)
+        await answer(cb, f"🛑 Stopped {len(keys)} script(s)", True)
+        return await present(cb, await view_owner())
+    await answer(cb)
+
+
+@router.message(Command("owner", "runs", "admin"), IS_ADMIN)
+async def cmd_owner(message: Message):
+    await present(message, await view_owner())
+
+
+def _log_files() -> list[str]:
+    """Every *.log inside every user's projects (run.log included) + the panel's own logs next to this script."""
+    out: list[str] = []
+    for uid, proj in _projects():
+        for root, dirs, files in os.walk(project_dir(uid, proj)):
+            dirs[:] = [d for d in dirs if d not in HIDDEN]
+            out += [os.path.join(root, f) for f in files if f.endswith(".log")]
+    with contextlib.suppress(OSError):
+        out += [f for f in os.listdir(".") if os.path.isfile(f) and (f.endswith(".log") or f == "nohup.out")]
+    return out
+
+
+def _clean_logs() -> tuple[int, int]:
+    """Empty every log in place (never deleted), so running scripts keep writing to a valid handle."""
+    n = freed = 0
+    for p in _log_files():
+        size = _fsize(p)
+        if size <= 0:
+            continue
+        try:
+            with open(p, "r+b") as f:
+                f.truncate(0)
+        except OSError:
+            continue
+        n += 1
+        freed += size
+    return n, freed
+
+
+async def view_log_cleanup():
+    paths = await asyncio.to_thread(_log_files)
+    sizes = await asyncio.to_thread(lambda: [_fsize(p) for p in paths])
+    total = sum(sizes)
+    run = sum(1 for p in paths if os.path.basename(p) == "run.log")
+    r = (Rich().h(2, "🧹 Clean logs")
+         .table(["Item", "Value"], [["Bot logs (run.log)", run], ["Other log files", len(paths) - run],
+                                    ["Total size", format_size(total)]])
+         .quote("Logs are emptied, not deleted: running scripts keep logging normally.")
+         .footer(time.strftime("%H:%M:%S")))
+    rows = [[btn(f"Clean all logs ({format_size(total)})", Own(a="lcy").pack(), DANGER)] if total else [],
+            [btn("🔄 Rescan", Own(a="lc").pack(), PRIMARY), btn("🔙 Owner Panel", Own(a="l").pack())]]
+    return r, kb(*rows)
+
+
+@router.message(Command("cleanup"), IS_ADMIN)
+async def cmd_cleanup(message: Message):
+    await present(message, await view_log_cleanup())
+
+
+@router.message(Command("inactive"), IS_ADMIN)
+async def cmd_inactive(message: Message):
+    await present(message, await view_inactive(message.from_user.id), embed=True)
+
+
+# ============================================================================ #
+# STARTUP / SHUTDOWN
+# ============================================================================ #
+COMMANDS = [
+    ("start", "Open main panel"), ("myfiles", "Graphical file manager"), ("dashboard", "System vitals (admin)"),
+    ("newproject", "Create project"), ("deleteproject", "Delete project"), ("myprojects", "Switch projects"),
+    ("run", "Run .py file"), ("stop", "Stop script"), ("input", "Send OTP/password"), ("logs", "View logs"),
+    ("tree", "View project map"), ("backup", "Cloud save (admin)"), ("restore", "Restore a backup (admin)"), ("clone", "Clone repo"),
+    ("export", "Download ZIP"), ("import", "Import ZIP"), ("rename", "Rename file/folder"),
+    ("rmdir", "Delete folder"), ("installreqs", "Install requirements"), ("help", "Help & guide"), ("owner", "Owner panel (admin)"),
+    ("cleanup", "Clean all logs (admin)"), ("inactive", "Delete inactive files/projects (admin)"),
+]
+
+
+@dp.startup()
+async def on_startup():
+    me = await bot.get_me()
+    log.info("Started as @%s · aiogram %s · rich=%s", me.username, aiogram.__version__, ui.RICH_ENABLED)
+    if not ADMIN_IDS:
+        log.warning("ADMIN_IDS is empty: /backup, /dashboard and /broadcast are disabled.")
+    await restore_system()
+    os.makedirs(BASE_DIR, exist_ok=True)
+    await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS])
+    if BACKUP_CHANNEL_ID:
+        spawn(auto_backup_loop())
+    else:
+        log.warning("BACKUP_CHANNEL_ID is empty: cloud backup and restore are disabled.")
+    if MAX_SCRIPT_MB > 0:
+        spawn(memory_guard_loop())
+    spawn(resume_active_processes())          # background: never blocks the bot from answering
+
+
+@dp.shutdown()
+async def on_shutdown():
+    global SHUTTING_DOWN
+    SHUTTING_DOWN = True                       # state file stays intact -> scripts resume next boot
+    for proc in list(ACTIVE_PROCESSES.values()):
+        if proc.returncode is None:
+            _signal_group(proc, signal.SIGTERM)
+    await asyncio.sleep(1)
+    for proc in list(ACTIVE_PROCESSES.values()):
+        if proc.returncode is None:
+            _signal_group(proc, signal.SIGKILL)
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
+    finally:
+        await bot.session.close()
+
 
 if __name__ == "__main__":
-    app.start()
-    asyncio.get_event_loop().run_until_complete(main_startup())
-    idle()
-    app.stop()
+    asyncio.run(main())
